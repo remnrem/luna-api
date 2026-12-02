@@ -127,14 +127,25 @@ save_cache_payload() {
   ls -la "${DEPS_DIR}" || true
 }
 
+# An incomplete cache (e.g. saved by a run that failed part-way) never stops
+# the build: fall back to rebuilding whatever is missing.
+if [[ "${MODE}" == "lunapi" ]] && { ! have_fftw_cache || ! have_lgbm_cache || ! have_luna_cache; }; then
+  echo "Cache incomplete for lunapi mode:" \
+    "fftw=$(have_fftw_cache && echo yes || echo no)" \
+    "lgbm=$(have_lgbm_cache && echo yes || echo no)" \
+    "luna=$(have_luna_cache && echo yes || echo no)"
+  MODE=luna
+  echo "Falling back to NATIVE_DEPS_MODE=${MODE}"
+fi
+if [[ "${MODE}" == "luna" ]] && { ! have_fftw_cache || ! have_lgbm_cache; }; then
+  echo "Cache incomplete for luna mode:" \
+    "fftw=$(have_fftw_cache && echo yes || echo no)" \
+    "lgbm=$(have_lgbm_cache && echo yes || echo no)"
+  MODE=all
+  echo "Falling back to NATIVE_DEPS_MODE=${MODE}"
+fi
+
 if [[ "${MODE}" == "lunapi" ]]; then
-  if ! have_fftw_cache || ! have_lgbm_cache || ! have_luna_cache; then
-    echo "lunapi mode requires cached FFTW/LGBM/luna-base artifacts, but cache is incomplete"
-    echo "have_fftw_cache=$(have_fftw_cache && echo true || echo false)"
-    echo "have_lgbm_cache=$(have_lgbm_cache && echo true || echo false)"
-    echo "have_luna_cache=$(have_luna_cache && echo true || echo false)"
-    exit 1
-  fi
   echo "Using cached native dependencies from ${CACHE_DIR} (lunapi-only mode)"
   restore_fftw
   restore_lgbm
@@ -147,12 +158,6 @@ if [[ "${MODE}" == "lunapi" ]]; then
 fi
 
 if [[ "${MODE}" == "luna" ]]; then
-  if ! have_fftw_cache || ! have_lgbm_cache; then
-    echo "luna mode requires cached FFTW/LGBM artifacts, but cache is incomplete"
-    echo "have_fftw_cache=$(have_fftw_cache && echo true || echo false)"
-    echo "have_lgbm_cache=$(have_lgbm_cache && echo true || echo false)"
-    exit 1
-  fi
   echo "Using cached FFTW/LGBM and rebuilding luna-base"
   restore_fftw
   restore_lgbm
