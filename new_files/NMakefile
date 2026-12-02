@@ -115,12 +115,14 @@ CPP_SOURCES = annot/annot-eval.cpp \
 	      edf/canonical.cpp \
 	      edf/chep.cpp \
 	      edf/covar.cpp \
+	      edf/dense_sample_store.cpp \
 	      edf/dump-intervals.cpp \
 	      edf/dumper.cpp \
 	      edf/edf-minus.cpp \
 	      edf/edf.cpp \
 	      edf/freezer.cpp \
 	      edf/insert.cpp \
+	      edf/lsf.cpp \
 	      edf/masks.cpp \
 	      edf/merger.cpp \
 	      edf/old-canonical.cpp \
@@ -152,7 +154,10 @@ CPP_SOURCES = annot/annot-eval.cpp \
 	      lgbm/lgbm.cpp \
 	      lunapi/waveforms.cpp \
 	      lunapi/lunapi.cpp \
+	      lunapi/result_io.cpp \
+	      lunapi/result_query.cpp \
 	      lunapi/rtables.cpp \
+	      duckdb/reader_sqlite.cpp \
 	      lunapi/segsrv.cpp \
 	      miscmath/crandom.cpp \
 	      miscmath/dynam.cpp \
@@ -318,8 +323,28 @@ MAIN_SRC = main.cpp
 MAIN_OBJ = main.obj
 
 
+# DuckDB result output (DUCKDB=1, the default for wheels). DUCKDB_PATH must be
+# an MSVC SDK: duckdb_static.lib built with /MD and the static extension
+# registry (luna_duckdb_static.h). MinGW/UCRT64 .a archives are not usable.
+!IFNDEF DUCKDB
+DUCKDB = 1
+!ENDIF
+!IFNDEF DUCKDB_PATH
+DUCKDB_PATH = ..\duckdb
+!ENDIF
+!IF "$(DUCKDB)" == "1"
+DUCK_OBJECTS = duckdb\writer.obj duckdb\catalog.obj duckdb\reader_source.obj duckdb\reader_typed.obj
+DUCK_FLAGS = /DHAS_DUCKDB /DDUCKDB_STATIC_BUILD /DLUNA_DUCKDB_STATIC_EXTENSIONS /I$(DUCKDB_PATH)\include
+DUCK_LIBS = $(DUCKDB_PATH)\lib\duckdb_static.lib ws2_32.lib rstrtmgr.lib bcrypt.lib
+!ELSE
+DUCK_OBJECTS =
+DUCK_FLAGS =
+DUCK_LIBS =
+!ENDIF
+OBJECTS = $(OBJECTS) $(DUCK_OBJECTS)
+
 # Define the compiler flags
-CFLAGS = /O2 /EHsc /MD /bigobj $(INCLUDES) /DM_PI=3.14159265358979323846 /Dssize_t=ptrdiff_t /std:c++17 /DWINDOWS /DNOMINMAX /DHAS_LGBM
+CFLAGS = /O2 /EHsc /MD /bigobj /utf-8 $(INCLUDES) /DM_PI=3.14159265358979323846 /Dssize_t=ptrdiff_t /std:c++17 /DWINDOWS /DNOMINMAX /DHAS_LGBM $(DUCK_FLAGS)
 
 # Define the linker flags
 LDFLAGS = /LIBPATH:..\
@@ -331,13 +356,15 @@ LIBS = ..\libfftw3-3.lib ..\libfftw3-3.lib ..\libfftw3l-3.lib ..\lib_lightgbm.li
 all: $(LIB_NAME) $(EXE_NAME)
 
 
-# Build the static library
+# Build the static library. The DuckDB archive is deliberately NOT merged into
+# libluna.lib (as on Unix): the extension links it explicitly after libluna.
 $(LIB_NAME): $(OBJECTS)
-    lib /OUT:$(LIB_NAME) $(LDFLAGS) $(OBJECTS) $(LIBS) 
+    lib /OUT:$(LIB_NAME) $(LDFLAGS) $(OBJECTS) $(LIBS)
+    echo $(DUCKDB)> libluna-duckdb
 
 # Build the executable
 $(EXE_NAME): $(MAIN_OBJ) $(OBJECTS) $(LIB_NAME)
-	$(LINK) /OUT:$(EXE_NAME) $(MAIN_OBJ) $(OBJECTS) $(LIBS) $(LDFLAGS) /SUBSYSTEM:CONSOLE
+	$(LINK) /OUT:$(EXE_NAME) $(MAIN_OBJ) $(OBJECTS) $(LIBS) $(DUCK_LIBS) $(LDFLAGS) /SUBSYSTEM:CONSOLE
 
 
 # Compile the source files

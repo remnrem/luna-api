@@ -21,6 +21,11 @@ Results and Metadata
    :maxdepth: 2
 
    autoapi/lunapi/results/index
+   autoapi/lunapi/resultdb/index
+   autoapi/lunapi/destrat/index
+
+Result databases (SQLite / DuckDB), ``destrat`` queries and Parquet export
+are described in ``docs/RESULTS.md``.
 
 Signal Service and Visualization
 --------------------------------

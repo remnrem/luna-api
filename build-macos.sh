@@ -16,6 +16,8 @@ case "${LUNAPI_ORT}" in
 esac
 
 mkdir -p "${DEPS_DIR}" "${CACHE_DIR}"
+# LUNA_BASE_REF / LUNAPI_DUCKDB pinning and DuckDB SDK staging
+source "${ROOT}/scripts/native-duckdb.sh"
 
 FFTW_LIB="${CACHE_DIR}/libfftw3.a"
 FFTW_HDR="${CACHE_DIR}/fftw3.h"
@@ -35,7 +37,7 @@ case "${MODE}" in
     ;;
 esac
 
-echo "Native dependency mode: ${MODE} (ORT=${LUNAPI_ORT})"
+echo "Native dependency mode: ${MODE} (ORT=${LUNAPI_ORT}, DUCKDB=${LUNAPI_DUCKDB}, luna-base ${LUNA_BASE_REF})"
 
 have_fftw_cache() {
   [[ -f "${FFTW_LIB}" && -f "${FFTW_HDR}" ]]
@@ -56,6 +58,7 @@ have_luna_cache() {
     echo "Cached libluna ORT=${cached_ort}; requested ORT=${LUNAPI_ORT}. Rebuild with NATIVE_DEPS_MODE=luna." >&2
     return 1
   fi
+  luna_cache_matches
 }
 
 have_ort_cache() {
@@ -99,6 +102,8 @@ restore_luna() {
   chmod -R u+w "${DEPS_DIR}/luna-base" 2>/dev/null || true
   chmod u+w "${DEPS_DIR}/libluna.a" 2>/dev/null || true
   cp "${LUNA_LIB}" "${DEPS_DIR}/libluna.a"
+  cp "${CACHE_DIR}/libluna-duckdb" "${CACHE_DIR}/libluna-revision" "${DEPS_DIR}/"
+  restore_duckdb
   echo "${LUNAPI_ORT}" > "${DEPS_DIR}/libluna-ort"
   local luna_src=""
   local luna_dst="${DEPS_DIR}/luna-base"
@@ -142,6 +147,8 @@ save_cache_payload() {
     rm -rf "${ORT_CACHE}"
     cp -R "${ORT_DIST}" "${ORT_CACHE}"
   fi
+  write_luna_manifests "${CACHE_DIR}"
+  write_luna_manifests "${DEPS_DIR}"
   echo "CACHE_DIR=${CACHE_DIR}"
   ls -la "${CACHE_DIR}"
   ls -la "${DEPS_DIR}" || true
@@ -246,16 +253,18 @@ if [[ "${MODE}" == "all" ]]; then
 fi
 
 # luna-base (built in all/luna modes)
-cd "${DEPS_DIR}"
-rm -rf luna-base
-git clone https://github.com/remnrem/luna-base.git
-cd luna-base
+checkout_luna_base
+build_duckdb_sdk
+cd "${DEPS_DIR}/luna-base"
+# shellcheck disable=SC2046
 make -j4 ARCH=MAC LGBM=1 LGBM_PATH=../LightGBM/ \
   CPPFLAGS="${CPPFLAGS:-} -I${DEPS_DIR}/include" \
-  ORT="${LUNAPI_ORT}" ORT_PATH="${ORT_DIST}"
+  ORT="${LUNAPI_ORT}" ORT_PATH="${ORT_DIST}" \
+  $(luna_duckdb_make_args) libluna.a
 cp libluna.a "${LUNA_LIB}"
 cp libluna.a "${DEPS_DIR}/libluna.a"
 echo "${LUNAPI_ORT}" > "${DEPS_DIR}/libluna-ort"
+restore_duckdb
 
 save_cache_payload
 exit 0

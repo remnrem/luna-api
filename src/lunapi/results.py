@@ -275,10 +275,7 @@ def table( ts, cmd , strata = 'BL' ):
    pandas.DataFrame
        Result table with properly named columns.
    """
-   r = ts[cmd][strata]
-   t = pd.DataFrame( r[1] ).T
-   t.columns = r[0]
-   return t
+   return _table2df( ts[cmd][strata] )
 
 # --------------------------------------------------------------------------------
 
@@ -309,10 +306,13 @@ def tables( ts ):
 
 
 def _table2df( r ):
-   """Convert a single raw ``(column_names, data_matrix)`` tuple to a DataFrame."""
-   t = pd.DataFrame( r[1] ).T
-   t.columns = r[0]
-   return t
+   """Convert a single raw ``(column_names, data_matrix)`` tuple to a DataFrame.
+
+   Built column by column (see :func:`lunapi.resultdb.frame_from_columns`) so
+   integers, booleans, reals and text keep their own dtypes.
+   """
+   from .resultdb import table_to_frame
+   return table_to_frame( r )
 
 # --------------------------------------------------------------------------------
 

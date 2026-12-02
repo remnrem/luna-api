@@ -1,4 +1,7 @@
-"""Command-line adapter for the pure-Python :mod:`lunapi.destrat` reader.
+"""Command-line adapter for the :mod:`lunapi.destrat` reader.
+
+Reads Luna SQLite and typed DuckDB result databases (detected from each
+file's header; inputs may be mixed) through Luna's native reader.
 
 The command follows the useful, query-oriented part of the native
 ``destrat`` grammar.  Database paths and an optional command selector are
@@ -9,7 +12,6 @@ restrictions such as ``F/11,15``.
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 import textwrap
 from shutil import get_terminal_size
@@ -23,11 +25,12 @@ from .destrat import destrat
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="destrat.py",
-        description="Query Luna SQLite/destrat output databases.",
+        description="Query Luna result databases (SQLite or DuckDB; mixed inputs allowed).",
         epilog=(
             "Examples: destrat.py out.db; "
             "destrat.py out.db +PSD -r CH F -v PSD; "
-            "destrat.py out.db +PSD -r F/11,15 CH"
+            "destrat.py out-*.db +PSD -r F/11,15 CH; "
+            "destrat.py out.db +PSD -r CH F --parquet psd.parquet"
         ),
     )
     parser.add_argument(
@@ -66,7 +69,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-p", dest="precision", type=int, metavar="N",
-        help="print numeric values with N decimal places",
+        help="print floating-point values with N decimal places (text output "
+             "only; integers, text, booleans and Parquet values are unchanged)",
+    )
+    parser.add_argument(
+        "--parquet", dest="parquet", metavar="FILE",
+        help="write the selected table to a typed Parquet file instead of text",
     )
     # Native destrat uses -f to select database output mode.  The Python
     # reader is database-only, so accepting it keeps common invocations
@@ -178,6 +186,7 @@ def _write(text: str) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the Python destrat command and return an exit status."""
 
+    # argparse accepts both "-p 3" and the native compact "-p3".
     args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
         databases, command = _split_items(args.items)
@@ -189,13 +198,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         db = destrat(databases)
 
         if args.dictionary:
-            _write(db.vars().to_string(index=False))
+            _write(db.dictionary().drop(columns="FILE").drop_duplicates().to_string(index=False))
             return 0
 
         if command is None:
-            if args.rows or args.columns or args.variables or args.individuals:
-                raise ValueError("-r, -c, -v and -i require a command selector")
+            if args.rows or args.columns or args.variables or args.individuals or args.parquet:
+                raise ValueError("-r, -c, -v, -i and --parquet require a command selector")
             _write(_format_summary(db.tables()))
+            return 0
+
+        if args.parquet:
+            if args.include_command or args.behead:
+                raise ValueError("--parquet cannot be combined with -n or -b")
+            db.to_parquet(
+                args.parquet,
+                command,
+                r=_flatten(args.rows) or None,
+                c=_flatten(args.columns) or None,
+                v=_flatten(args.variables) or None,
+                ids=_flatten(args.individuals) or None,
+            )
             return 0
 
         frame = db.get(
@@ -213,7 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             _write(_format_frame(frame, args.precision))
         return 0
-    except (FileNotFoundError, ValueError, KeyError, sqlite3.Error) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"destrat.py: error: {exc}", file=sys.stderr)
         return 1
 

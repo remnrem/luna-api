@@ -27,6 +27,7 @@ Usage:
 
 Common examples:
   luna.py s.lst -o out.db sig=EEG @params.txt -s "EPOCH len=30 PSD"
+  luna.py s.lst -o out.db --sqlite -s "EPOCH len=30 PSD"
   luna.py s.lst 1 10 -o out.db -s "HEADERS"
   luna.py s.lst subject_001 -o out.db -s "DESC"
   luna.py --build /data/study > s.lst
@@ -37,8 +38,10 @@ Supported interface:
     SAMPLE_LIST              Tab-delimited ID / EDF / annotation sample list
     EDF                      Process one EDF/EDFZ/REC/SEDF recording
 
-  Output
-    -o FILE                  Write one SQLite result database (overwrites it)
+  Output (choose one; an existing file is replaced)
+    -o FILE                  Write a typed DuckDB result database (as luna -o)
+    --sqlite                 With -o, write the older SQLite format instead
+    -d FILE                  Same as -o FILE (DuckDB), as native luna -d
     -t DIRECTORY             Write Luna plain-text tables to a directory
 
   Commands
@@ -62,7 +65,8 @@ Supported interface:
     -h, --help                Show this help
 
 Not currently implemented by this interface:
-  -a/--append and Luna's standalone special tools such as --xml, --merge,
+  -a/--append, the leading "-d" dummy-input mode of the native luna
+  executable, and Luna's standalone special tools such as --xml, --merge,
   --repath, --gpa, --psc, --pops, and signal/filter design helpers.
   Use the native luna executable for those workflows.
 """
@@ -87,6 +91,7 @@ class CLIConfig:
 
     input_path: str | None = None
     output_db: str | None = None
+    output_format: str | None = None
     output_text: str | None = None
     command: str | None = None
     row_start: int | None = None
@@ -155,6 +160,11 @@ def parse_args(argv: Sequence[str]) -> CLIConfig:
         return CLIConfig(mode="help")
     if args[0] in ("-v", "--version"):
         return CLIConfig(mode="version")
+    if args[0] == "-d":
+        raise CLIError(
+            "the native luna '-d' dummy-input mode is not supported; "
+            "to write DuckDB results use: luna.py INPUT -d FILE"
+        )
     if args[0] == "--build":
         if len(args) == 1:
             raise CLIError("--build requires one or more folders")
@@ -168,6 +178,19 @@ def parse_args(argv: Sequence[str]) -> CLIConfig:
         config = CLIConfig(input_path=args[0])
         rest = args[1:]
 
+    output_option = None
+    sqlite_option = False
+
+    def set_db_output(token, value, fmt):
+        nonlocal output_option
+        if config.output_text is not None:
+            raise CLIError(f"cannot combine {token} and -t")
+        if output_option is not None:
+            raise CLIError(f"cannot combine {output_option} and {token}")
+        output_option = token
+        config.output_db = value
+        config.output_format = fmt
+
     i = 0
     while i < len(rest):
         token = rest[i]
@@ -178,21 +201,25 @@ def parse_args(argv: Sequence[str]) -> CLIConfig:
         if token in ("-v", "--version"):
             config.mode = "version"
             return config
-        if token in ("-o", "-t"):
+        if token in ("-o", "-d", "-t"):
             if i + 1 >= len(rest):
                 raise CLIError(f"{token} requires a path")
             value = rest[i + 1]
             if not value or value.startswith("-"):
                 raise CLIError(f"{token} requires a path")
-            if token == "-o":
-                if config.output_text is not None:
-                    raise CLIError("cannot combine -o and -t")
-                config.output_db = value
+            if token in ("-o", "-d"):
+                set_db_output(token, value, "duckdb")
             else:
-                if config.output_db is not None:
-                    raise CLIError("cannot combine -o and -t")
+                if output_option is not None:
+                    raise CLIError(f"cannot combine {output_option} and -t")
+                if config.output_text is not None:
+                    raise CLIError("-t given more than once")
                 config.output_text = value
             i += 2
+            continue
+        if token == "--sqlite":
+            sqlite_option = True
+            i += 1
             continue
         if token in ("-a", "--append"):
             raise CLIError("-a/--append is not supported yet; use -o to overwrite")
@@ -224,6 +251,10 @@ def parse_args(argv: Sequence[str]) -> CLIConfig:
         config.ids.append(token)
         i += 1
 
+    if sqlite_option:
+        if output_option != "-o":
+            raise CLIError("--sqlite applies only to -o FILE (-d is always DuckDB)")
+        config.output_format = "sqlite"
     return config
 
 
@@ -348,6 +379,15 @@ def _run(config: CLIConfig) -> int:
         print(table.to_string(index=False))
         return 0 if bool(table["Valid"].all()) else 1
 
+    if config.output_db is not None:
+        # Validate the format (and DuckDB support) before touching any file.
+        from .resultdb import resolve_format, output_path
+        try:
+            config.output_format = resolve_format(config.output_format)
+            output_path(config.output_db)
+        except (ValueError, RuntimeError) as exc:
+            raise CLIError(str(exc)) from exc
+
     command = _read_command(config)
     single_edf = _is_single_edf(config.input_path)
     if single_edf:
@@ -363,22 +403,27 @@ def _run(config: CLIConfig) -> int:
     _print_banner("starting", started)
     print(f"input(s): {config.input_path}", file=sys.stderr)
     if config.output_db is not None:
-        print(f"output  : {config.output_db}", file=sys.stderr)
+        print(f"output  : {config.output_db} ({config.output_format})", file=sys.stderr)
     elif config.output_text is not None:
         print(f"output  : {config.output_text}", file=sys.stderr)
     print(f"commands: c1\t{command}\t", file=sys.stderr)
 
     if config.output_db is not None:
-        project.eng.output_attach(config.output_db)
+        project.eng.output_attach(os.path.expanduser(config.output_db), config.output_format)
     elif config.output_text is not None:
         project.eng.output_plaintext(config.output_text)
 
     failures = 0
+    not_run = 0
     try:
         for ordinal, row in enumerate(rows, start=1):
             ident = str(row[0])
+            if not_run:
+                not_run += 1
+                continue
             print("\n___________________________________________________________________", file=sys.stderr)
             print(f"Processing: {ident} [ #{ordinal} ]", file=sys.stderr)
+            evaluating = False
             try:
                 # Reinitialize per record just as the existing file-output
                 # worker does, while preserving the configured output writer.
@@ -388,17 +433,32 @@ def _run(config: CLIConfig) -> int:
                     record = _inst(project.eng.inst(ident, config.input_path))
                 else:
                     record = project.inst(ident)
+                evaluating = True
                 log = record.edf.eval_file(command)
+                evaluating = False
                 _print_eval_log(log)
             except Exception as exc:  # keep processing the remaining records
                 failures += 1
                 print(f"luna.py: ERROR processing {ident}: {exc}", file=sys.stderr)
                 project.reset()
+                if evaluating and config.output_db is not None:
+                    # The native writer rolled back this record and closed the
+                    # database (earlier records are kept). Re-attaching would
+                    # replace the file, so stop rather than lose results.
+                    print(f"luna.py: output {config.output_db} was closed after this failure; "
+                          "remaining records are not processed", file=sys.stderr)
+                    not_run = 1
+                elif evaluating and config.output_text is not None:
+                    project.eng.output_plaintext(config.output_text)
     finally:
         if config.output_db is not None or config.output_text is not None:
             project.eng.output_close()
 
-    print(f"...processed {len(rows)} EDFs, done.", file=sys.stderr)
+    if not_run:
+        not_run -= 1  # the failed record itself was counted as a failure
+        failures += not_run
+        print(f"...{not_run} record(s) not processed after output was closed", file=sys.stderr)
+    print(f"...processed {len(rows) - not_run} EDFs, done.", file=sys.stderr)
     if failures == 0:
         print("...processed 1 command set(s),  all of which passed", file=sys.stderr)
     else:

@@ -23,6 +23,19 @@ set_target_properties( fftw3     PROPERTIES IMPORTED_LOCATION "/usr/local/lib/li
 
 pybind11_add_module( lunapi0 src/lunapi/lunapi0.cpp )
 
-target_link_libraries( lunapi0 PRIVATE luna lightgbm fftw3 )
+# libluna is built with DUCKDB=1 against the SDK in /usr/local/duckdb; link
+# that archive after libluna (libluna does not embed it).
+set(DUCKDB_SDK "/usr/local/duckdb")
+find_package(Threads REQUIRED)
+add_library( duckdb_static STATIC IMPORTED GLOBAL )
+set_target_properties( duckdb_static PROPERTIES
+  IMPORTED_LOCATION "${DUCKDB_SDK}/lib/libduckdb_static.a"
+  INTERFACE_INCLUDE_DIRECTORIES "${DUCKDB_SDK}/include"
+  INTERFACE_COMPILE_DEFINITIONS "DUCKDB_STATIC_BUILD;LUNA_DUCKDB_STATIC_EXTENSIONS"
+  INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS}" )
+
+target_link_libraries( lunapi0 PRIVATE luna duckdb_static lightgbm fftw3 Threads::Threads )
+target_compile_definitions( lunapi0 PRIVATE HAS_DUCKDB )
+target_link_options( lunapi0 PRIVATE "LINKER:--exclude-libs,ALL" )
 
 install(TARGETS lunapi0 LIBRARY DESTINATION lunapi )
