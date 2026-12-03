@@ -206,7 +206,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: depends/duckdb
-          key: duckdb-msvc-md-2.0.1-${{ hashFiles('depends/luna-base/scripts/ci/build_duckdb.py') }}
+          key: duckdb-msvc-md-x86-64-2.0.1-${{ hashFiles('depends/luna-base/scripts/ci/build_duckdb.py') }}
 
       - name: Build MSVC DuckDB SDK
         if: steps.duckdb.outputs.cache-hit != 'true'
@@ -214,6 +214,14 @@ jobs:
         run: |
           python depends\luna-base\scripts\ci\build_duckdb.py --toolchain msvc --generator Ninja --no-shared --jobs 4 ^
             --prefix depends\duckdb --source depends\duckdb-source --build-dir depends\duckdb-build
+
+      - name: Verify MSVC DuckDB CPU target
+        shell: pwsh
+        run: |
+          $sdk = Get-Content depends/duckdb/manifest.json -Raw | ConvertFrom-Json
+          if ($sdk.cpu_target -ne 'x86-64') {
+            throw 'DuckDB SDK must target baseline x86-64. Use an updated luna-base ref.'
+          }
 
       - name: FFTW
         shell: cmd

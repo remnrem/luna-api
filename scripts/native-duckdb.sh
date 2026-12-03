@@ -72,7 +72,12 @@ have_duckdb_cache() {
      && -f "${DUCKDB_CACHE}/include/duckdb.h" \
      && -f "${DUCKDB_CACHE}/include/luna_duckdb_static.h" \
      && -f "${DUCKDB_CACHE}/manifest.json" ]] || return 1
-  grep -q "\"version\": \"${DUCKDB_VERSION}\"" "${DUCKDB_CACHE}/manifest.json"
+  grep -q "\"version\": \"${DUCKDB_VERSION}\"" "${DUCKDB_CACHE}/manifest.json" || return 1
+  case "${DUCKDB_OSX_ARCH:-$(uname -m)}" in
+    x86_64|amd64)
+      grep -q '"cpu_target": "x86-64"' "${DUCKDB_CACHE}/manifest.json" || return 1
+      ;;
+  esac
 }
 
 # Build the SDK with luna-base's pinned builder (needs CMake; done once and cached).

@@ -82,7 +82,9 @@ class proj:
 
     def __init__(self, verbose = True ):
         self.n = 0
-        if verbose: print( "initiated lunapi",lp_version,proj.eng ,"\n" )
+        if verbose:
+            luna_version = _luna.version().split()[0]
+            print(f"initiated lunapi v{lp_version}, luna {luna_version}")
         self.silence( False )
         self.eng = _luna.inaugurate()
 
