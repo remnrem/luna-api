@@ -9,6 +9,8 @@ Uses two fixture tracks:
   lp + tmp_sl      — file-based sample-list workflow
 """
 
+from pathlib import Path
+
 import pytest
 import pandas as pd
 import numpy as np
@@ -183,8 +185,10 @@ def test_sample_list_path_applies_to_one_read_only(lp, tmp_path, tmp_edf):
     sl = tmp_path / "rel.lst"
     sl.write_text("s1\tx.edf\n")
 
+    # Luna joins with "/", so on Windows the result is "...\\data/x.edf":
+    # compare as paths (Windows treats both separators alike), not strings.
     lp.sample_list(str(sl), path=str(data))            # no trailing separator
-    assert lp.sample_list().EDF.iloc[0] == str(data / "x.edf")
+    assert Path(lp.sample_list().EDF.iloc[0]) == data / "x.edf"
 
     lp.sample_list(str(sl))                            # no path: earlier one must not carry over
     assert lp.sample_list().EDF.iloc[0] == "x.edf"
@@ -194,6 +198,8 @@ def test_sample_list_path_applies_to_one_read_only(lp, tmp_path, tmp_edf):
     assert lp.sample_list().EDF.iloc[0] == "x.edf"
 
     lp.sample_list(str(sl), path=str(data) + "/")      # trailing separator not doubled
-    assert lp.sample_list().EDF.iloc[0] == str(data / "x.edf")
+    edf = lp.sample_list().EDF.iloc[0]
+    assert "//" not in edf
+    assert Path(edf) == data / "x.edf"
     lp.sample_list(str(sl), path="")
     lp.clear()
