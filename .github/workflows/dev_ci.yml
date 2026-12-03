@@ -1,0 +1,54 @@
+name: Dev CI (luna 1.9)
+
+# Development builds for the luna-1.9-dev branch: build wheels against the
+# current luna-base luna-1.9-dev commit, test the installed wheels, upload
+# them as workflow artifacts. Never publishes; uses no PyPI credentials.
+
+on:
+  push:
+    branches: [luna-1.9-dev]
+  pull_request:
+    branches: [luna-1.9-dev]
+  workflow_dispatch:
+    inputs:
+      luna_base_ref:
+        description: "luna-base branch, tag or commit"
+        default: luna-1.9-dev
+      build_mode:
+        description: "Native dependency mode"
+        type: choice
+        default: lunapi
+        options: [lunapi, luna, all]
+      cibw_build:
+        description: "Python versions (CIBW_BUILD)"
+        default: "cp310-* cp313-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Byte-compile and shell syntax
+        run: |
+          python -m compileall -q src/lunapi tests
+          bash -n build-linux.sh build-macos.sh scripts/native-duckdb.sh
+
+  wheels:
+    needs: python
+    uses: ./.github/workflows/wheels.yml
+    with:
+      luna_base_ref: ${{ inputs.luna_base_ref || 'luna-1.9-dev' }}
+      build_mode: ${{ inputs.build_mode || 'lunapi' }}
+      cibw_build: ${{ inputs.cibw_build || 'cp310-* cp313-*' }}
+      artifact_prefix: dev-wheels

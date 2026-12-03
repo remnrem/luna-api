@@ -1,0 +1,298 @@
+name: Build and test wheels (reusable)
+
+# Builds lunapi wheels against a pinned luna-base commit with the static
+# DuckDB SDK, runs the test suite against each *installed* wheel, and uploads
+# the wheels as artifacts. This workflow never publishes anything; publishing
+# is a separate, gated job in publish_to_pypi.yml.
+
+on:
+  workflow_call:
+    inputs:
+      luna_base_ref:
+        description: "luna-base branch, tag or commit"
+        type: string
+        default: luna-1.9-dev
+      build_mode:
+        description: "Native dependency mode: lunapi | luna | all"
+        type: string
+        default: lunapi
+      cibw_build:
+        description: "cibuildwheel CIBW_BUILD selector"
+        type: string
+        default: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
+      platforms:
+        description: "all | unix | windows"
+        type: string
+        default: all
+      artifact_prefix:
+        type: string
+        default: wheels
+    outputs:
+      luna_base_commit:
+        value: ${{ jobs.resolve.outputs.commit }}
+
+env:
+  LIGHTGBM_REF: v4.6.0
+  # v5: luna-base pinned by commit, libluna built with DUCKDB=1, DuckDB SDK
+  # cached alongside. Older (v4) payloads are never reused as-is.
+  NATIVE_DEPS_CACHE_VERSION: v5
+  # Installed-wheel tests: install the "test" extra from pyproject.toml (its
+  # duckdb pin carries a python_version marker; passing that marker through
+  # CIBW_TEST_REQUIRES breaks on Windows shell quoting).
+  CIBW_TEST_EXTRAS: "test"
+  CIBW_TEST_COMMAND: "pytest -q -p no:cacheprovider {project}/tests"
+
+jobs:
+  resolve:
+    name: Resolve luna-base ${{ inputs.luna_base_ref }}
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.ref.outputs.commit }}
+    steps:
+      - id: ref
+        env:
+          REF: ${{ inputs.luna_base_ref }}
+        run: |
+          if [[ "${REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            commit="${REF}"
+          else
+            commit="$(git ls-remote https://github.com/remnrem/luna-base.git "refs/heads/${REF}" "refs/tags/${REF}^{}" "refs/tags/${REF}" | awk 'NR==1{print $1}')"
+          fi
+          [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || { echo "cannot resolve luna-base ref '${REF}'"; exit 1; }
+          echo "luna-base ${REF} -> ${commit}"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+
+  unix:
+    name: Wheels ${{ matrix.os }}
+    if: inputs.platforms != 'windows'
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-15-intel]
+    env:
+      DEPENDS_CACHE_DIR: ${{ github.workspace }}/depends-cache/${{ matrix.os }}
+      LUNA_BASE_REF: ${{ needs.resolve.outputs.commit }}
+      CACHE_PREFIX: native-deps-v5-${{ matrix.os }}-
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: mkdir -p "${DEPENDS_CACHE_DIR}"
+
+      # Exact key: same luna-base commit and build inputs. Fallback (prefix):
+      # reuse FFTW/LightGBM/DuckDB SDK and rebuild libluna only.
+      - name: Restore native dependency cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.DEPENDS_CACHE_DIR }}
+          key: ${{ env.CACHE_PREFIX }}${{ env.LUNA_BASE_REF }}-${{ hashFiles('build-linux.sh', 'build-macos.sh', 'scripts/native-duckdb.sh', 'cmake/LunapiNative.cmake', 'CMakeLists.txt.GITHUB', 'CMakeLists.txt.MAC_x86') }}
+          restore-keys: ${{ env.CACHE_PREFIX }}
+
+      - name: Resolve effective native mode
+        id: mode
+        run: |
+          requested="${{ inputs.build_mode }}"
+          effective="${requested}"
+          if [[ "${{ steps.cache.outputs.cache-hit }}" != "true" && "${requested}" == "lunapi" ]]; then
+            if [[ -n "${{ steps.cache.outputs.cache-matched-key }}" ]]; then
+              effective="luna"   # partial payload: rebuild libluna for this commit
+            else
+              effective="all"
+            fi
+          fi
+          if [[ -z "${{ steps.cache.outputs.cache-matched-key }}" && "${effective}" == "luna" ]]; then
+            effective="all"
+          fi
+          echo "Native deps mode: requested=${requested} effective=${effective}"
+          echo "effective=${effective}" >> "$GITHUB_OUTPUT"
+
+      - name: Set deployment target (macOS)
+        if: startsWith(matrix.os, 'macos-')
+        run: |
+          if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then t=10.15; else t=11.0; fi
+          echo "MACOSX_DEPLOYMENT_TARGET=${t}" >> "$GITHUB_ENV"
+          echo "CMAKE_OSX_DEPLOYMENT_TARGET=${t}" >> "$GITHUB_ENV"
+
+      - name: Build and test wheels
+        uses: pypa/cibuildwheel@v3.4.0
+        env:
+          CIBW_BUILD: ${{ inputs.cibw_build }}
+          CIBW_SKIP: "*-musllinux_*"
+          CIBW_ARCHS_MACOS: native
+          CIBW_ARCHS_LINUX: x86_64
+          CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ env.DEPENDS_CACHE_DIR }}:/project/depends-cache/${{ matrix.os }}"
+          CIBW_BEFORE_BUILD: "python -m pip install -U pip setuptools wheel 'ninja==1.11.1.1'"
+          CIBW_ENVIRONMENT: "PIP_ONLY_BINARY=ninja LUNA_BASE_REF=${{ env.LUNA_BASE_REF }}"
+          CIBW_BEFORE_ALL_LINUX: "cd {package} && LUNA_BASE_REF=${{ env.LUNA_BASE_REF }} DEPENDS_CACHE_DIR=/project/depends-cache/${{ matrix.os }} NATIVE_DEPS_MODE=${{ steps.mode.outputs.effective }} bash build-linux.sh"
+          CIBW_BEFORE_ALL_MACOS: "LUNA_BASE_REF=${{ env.LUNA_BASE_REF }} DEPENDS_CACHE_DIR=${{ env.DEPENDS_CACHE_DIR }} NATIVE_DEPS_MODE=${{ steps.mode.outputs.effective }} bash build-macos.sh"
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} {wheel}"
+        with:
+          output-dir: wheelhouse
+
+      - name: Record build manifest
+        if: always()
+        run: |
+          {
+            echo "luna_base_ref=${{ inputs.luna_base_ref }}"
+            echo "luna_base_commit=${LUNA_BASE_REF}"
+            echo "native_mode=${{ steps.mode.outputs.effective }}"
+            for f in libluna-duckdb libluna-revision libluna-ort; do
+              [[ -f "depends/$f" ]] && echo "$f=$(cat depends/$f)"
+            done
+            [[ -f depends/duckdb/manifest.json ]] && cat depends/duckdb/manifest.json
+          } > wheelhouse/BUILD-MANIFEST-${{ matrix.os }}.txt || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}-${{ matrix.os }}
+          path: |
+            wheelhouse/*.whl
+            wheelhouse/BUILD-MANIFEST-*.txt
+
+      - name: Check native cache payload
+        if: always()
+        id: payload
+        run: |
+          if find "${DEPENDS_CACHE_DIR}" -mindepth 1 -print -quit | grep -q .; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save native dependency cache
+        if: always() && steps.cache.outputs.cache-hit != 'true' && steps.payload.outputs.has_files == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.DEPENDS_CACHE_DIR }}
+          key: ${{ env.CACHE_PREFIX }}${{ env.LUNA_BASE_REF }}-${{ hashFiles('build-linux.sh', 'build-macos.sh', 'scripts/native-duckdb.sh', 'cmake/LunapiNative.cmake', 'CMakeLists.txt.GITHUB', 'CMakeLists.txt.MAC_x86') }}
+
+  windows:
+    name: Wheels windows-latest
+    if: inputs.platforms != 'unix'
+    needs: resolve
+    runs-on: windows-latest
+    env:
+      LUNA_BASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+      LUNA_BASE_REVISION: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip cibuildwheel ninja
+
+      - name: Check out pinned luna-base
+        shell: bash
+        run: |
+          mkdir -p depends
+          git init -q depends/luna-base
+          git -C depends/luna-base remote add origin https://github.com/remnrem/luna-base.git
+          git -C depends/luna-base fetch -q --depth 1 origin "${LUNA_BASE_COMMIT}"
+          git -C depends/luna-base checkout -q --detach FETCH_HEAD
+          test "$(git -C depends/luna-base rev-parse HEAD)" = "${LUNA_BASE_COMMIT}"
+
+      # The MSVC (/MD) SDK is a different artifact from luna-base's MSYS2
+      # UCRT64 SDK; MinGW archives cannot be linked into an MSVC extension.
+      - name: Restore MSVC DuckDB SDK
+        id: duckdb
+        uses: actions/cache@v4
+        with:
+          path: depends/duckdb
+          key: duckdb-msvc-md-x86-64-2.0.1-${{ hashFiles('depends/luna-base/scripts/ci/build_duckdb.py') }}
+
+      - name: Build MSVC DuckDB SDK
+        if: steps.duckdb.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          python depends\luna-base\scripts\ci\build_duckdb.py --toolchain msvc --generator Ninja --no-shared --jobs 4 ^
+            --prefix depends\duckdb --source depends\duckdb-source --build-dir depends\duckdb-build
+
+      - name: Verify MSVC DuckDB CPU target
+        shell: pwsh
+        run: |
+          $sdk = Get-Content depends/duckdb/manifest.json -Raw | ConvertFrom-Json
+          if ($sdk.cpu_target -ne 'x86-64') {
+            throw 'DuckDB SDK must target baseline x86-64. Use an updated luna-base ref.'
+          }
+
+      - name: FFTW
+        shell: cmd
+        run: |
+          cd depends
+          curl -L https://fftw.org/pub/fftw/fftw-3.3.5-dll64.zip -o fftw-3.3.5-dll64.zip
+          7z x fftw-3.3.5-dll64.zip -offtw-3.3.5-dll64
+          cd fftw-3.3.5-dll64
+          lib /def:libfftw3-3.def
+          lib /def:libfftw3f-3.def
+          lib /def:libfftw3l-3.def
+          copy libfftw3-3.lib ..
+          copy libfftw3f-3.lib ..
+          copy libfftw3l-3.lib ..
+
+      - name: LightGBM
+        shell: cmd
+        run: |
+          cd depends
+          git clone --recursive --branch %LIGHTGBM_REF% --depth 1 https://github.com/microsoft/LightGBM
+          cd LightGBM
+          mkdir build
+          cd build
+          cmake -DBUILD_STATIC_LIB=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_OPENMP=OFF -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release ..
+          nmake
+          cd ..
+          copy lib_lightgbm.lib ..
+
+      - name: libluna (DUCKDB=1)
+        shell: cmd
+        run: |
+          cd depends\luna-base
+          copy %GITHUB_WORKSPACE%\new_files\NMakefile .
+          copy %GITHUB_WORKSPACE%\new_files\unistd.h .
+          git clone --depth 1 https://github.com/tronkko/dirent.git
+          git clone --depth 1 https://github.com/alex85k/wingetopt.git
+          nmake -f NMakefile DUCKDB=1 DUCKDB_PATH=..\duckdb libluna.lib
+          if errorlevel 1 exit /b 1
+          copy libluna.lib ..
+          copy libluna-duckdb ..
+          echo %LUNA_BASE_COMMIT%> ..\libluna-revision
+
+      - name: Use Windows CMakeLists
+        shell: cmd
+        run: copy new_files\CMakeLists.txt.WINDOWS CMakeLists.txt
+
+      - name: Build and test wheels
+        run: python -m cibuildwheel --platform windows --output-dir wheelhouse .
+        env:
+          CIBW_BUILD: ${{ inputs.cibw_build }}
+          CIBW_SKIP: "pp* cp*-win32"
+          CIBW_ARCHS_WINDOWS: AMD64
+          CIBW_ENVIRONMENT_WINDOWS: CMAKE_ARGS="-A x64" LUNA_BASE_REVISION="${{ needs.resolve.outputs.commit }}"
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: 'delvewheel repair --add-path "${{ github.workspace }}\depends\fftw-3.3.5-dll64" -w {dest_dir} {wheel}'
+          CIBW_BEFORE_BUILD: "pip install -U setuptools wheel pybind11"
+
+      - name: Record build manifest
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p wheelhouse
+          {
+            echo "luna_base_ref=${{ inputs.luna_base_ref }}"
+            echo "luna_base_commit=${LUNA_BASE_COMMIT}"
+            echo "libluna-duckdb=$(cat depends/libluna-duckdb 2>/dev/null)"
+            cat depends/duckdb/manifest.json 2>/dev/null
+          } > wheelhouse/BUILD-MANIFEST-windows.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_prefix }}-windows
+          path: |
+            wheelhouse/*.whl
+            wheelhouse/BUILD-MANIFEST-*.txt

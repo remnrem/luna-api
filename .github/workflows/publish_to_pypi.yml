@@ -1,5 +1,13 @@
 name: Build and Publish
 
+# Release builds for all platforms. Wheels are always built and tested by
+# wheels.yml; uploading to PyPI is a separate job that runs only when ALL of:
+#   - the `publish` input is explicitly true,
+#   - the run is on the main branch or a v* tag,
+#   - the package version is not a development release (e.g. 1.9.0.dev0),
+#     unless `allow_prerelease` is set for an a/b/rc pre-release.
+# Development builds (dev_ci.yml) never reach this job.
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,173 +16,68 @@ on:
         required: true
         default: "lunapi"
         type: choice
-        options:
-          - lunapi
-          - luna
-          - all
+        options: [lunapi, luna, all]
+      luna_base_ref:
+        description: "luna-base branch, tag or commit (recorded in each wheel); lunapi 1.9 needs the 1.9 native API"
+        required: true
+        default: luna-1.9-dev
+      platforms:
+        description: "Platforms"
+        type: choice
+        default: all
+        options: [all, unix, windows]
+      publish:
+        description: "Upload to PyPI after the wheels pass their tests"
+        type: boolean
+        default: false
+      allow_prerelease:
+        description: "Allow an a/b/rc pre-release version (never .dev)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  build_wheels:
-    name: Build wheels on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    env:
-      DEPENDS_CACHE_DIR: ${{ github.workspace }}/depends-cache/${{ matrix.os }}
-      # v4 defaults macOS libluna to ORT disabled.
-      NATIVE_DEPS_CACHE_VERSION: v4
-      # Important usage note:
-      # 1. Run once with NATIVE_DEPS_MODE: all to seed full cache payload for the new structure.
-      # 2. Then switch to NATIVE_DEPS_MODE: lunapi for fast runs.
-      # 3. Use NATIVE_DEPS_MODE: luna when only libluna.a needs rebuilding.
-      # Native build mode:
-      # - all: rebuild FFTW + LightGBM + libluna, then build lunapi
-      # - luna: reuse cached FFTW/LightGBM, rebuild libluna, then build lunapi
-      # - lunapi: reuse cached FFTW/LightGBM/libluna, build lunapi only
-      # macOS ORT support is disabled by default. Linux/Windows are unchanged.
-      NATIVE_DEPS_MODE: ${{ inputs.build_mode }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            job_name: "Ubuntu AMD64 Build"
-          - os: macos-15
-            job_name: "MacOS 15 ARM64 Build"
-          - os: macos-15-intel
-            job_name: "MacOS 15 x86_64 Build"
+  wheels:
+    uses: ./.github/workflows/wheels.yml
+    with:
+      luna_base_ref: ${{ inputs.luna_base_ref }}
+      build_mode: ${{ inputs.build_mode }}
+      platforms: ${{ inputs.platforms }}
 
+  publish:
+    name: Publish to PyPI
+    needs: wheels
+    if: inputs.publish && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    environment: pypi
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install setuptools wheel twine
-
-      - name: Ensure native cache directory exists
-        run: mkdir -p "${DEPENDS_CACHE_DIR}"
-
-      - name: Restore native dependency cache
-        id: native_deps_cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.DEPENDS_CACHE_DIR }}
-          key: native-deps-${{ env.NATIVE_DEPS_CACHE_VERSION }}-${{ matrix.os }}-${{ hashFiles('build-linux.sh', 'build-macos.sh', 'CMakeLists.txt.GITHUB', 'CMakeLists.txt.MAC_x86', 'pyproject.toml') }}
-          restore-keys: |
-            native-deps-${{ env.NATIVE_DEPS_CACHE_VERSION }}-${{ matrix.os }}-
-
-      - name: Native dependency cache summary
-        run: |
-          echo "Native deps mode: ${NATIVE_DEPS_MODE}"
-          echo "Native deps cache hit: ${{ steps.native_deps_cache.outputs.cache-hit }}"
-          echo "Native deps matched key: ${{ steps.native_deps_cache.outputs.cache-matched-key }}"
-          if [[ "${{ steps.native_deps_cache.outputs.cache-hit }}" == "true" || -n "${{ steps.native_deps_cache.outputs.cache-matched-key }}" ]]; then
-            echo "Reusing cached LightGBM/FFTW/Luna artifacts from ${DEPENDS_CACHE_DIR}"
-          else
-            echo "Cache miss: dependencies will be rebuilt and cached"
-          fi
-
-      - name: Resolve effective native mode
-        id: native_mode
-        run: |
-          requested="${NATIVE_DEPS_MODE}"
-          hit="${{ steps.native_deps_cache.outputs.cache-hit }}"
-          matched_key="${{ steps.native_deps_cache.outputs.cache-matched-key }}"
-          has_cache="false"
-          if [[ "${hit}" == "true" ]]; then
-            has_cache="true"
-          fi
-          effective="${requested}"
-          if [[ "${has_cache}" != "true" && "${requested}" != "all" ]]; then
-            effective="all"
-            echo "Cache miss with requested mode '${requested}'; falling back to '${effective}' for this runner"
-          fi
-          echo "requested=${requested}" >> "$GITHUB_OUTPUT"
-          echo "effective=${effective}" >> "$GITHUB_OUTPUT"
-          echo "Using native deps mode: ${effective}"
-
-      # Set per-runner macOS targets
-      - name: Set deployment target (macOS)
-        if: startsWith(matrix.os, 'macos-')
-        run: |
-          if [[ "${{ matrix.os }}" == "macos-15-intel" ]]; then
-            echo "MACOSX_DEPLOYMENT_TARGET=10.15" >> $GITHUB_ENV
-            echo "CMAKE_OSX_DEPLOYMENT_TARGET=10.15" >> $GITHUB_ENV
-          else
-            # macOS-15 / arm64 must be >= 11.0
-            echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> $GITHUB_ENV
-            echo "CMAKE_OSX_DEPLOYMENT_TARGET=11.0" >> $GITHUB_ENV
-          fi
-
-      - name: Cache cibuildwheel tools (macOS)
-        if: startsWith(matrix.os, 'macos-')
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/cibuildwheel
-          key: cibuildwheel-tools-macos-v3.4.0
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4.0
+      - name: Check version is releasable
         env:
-          CIBW_ARCHS_MACOS: "native"     # macos-15-intel => x86_64, macos-15 => arm64
-          CIBW_ARCHS_LINUX: "x86_64"
-          # Persist native-deps cache generated inside Linux build containers
-          # back to the host workspace for actions/cache save/restore.
-          CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ env.DEPENDS_CACHE_DIR }}:/project/depends-cache/${{ matrix.os }}"
-
-          # Avoid slow ninja build-from-source
-          CIBW_BEFORE_BUILD: "python -m pip install -U pip setuptools wheel 'ninja==1.11.1.1'"
-          CIBW_ENVIRONMENT: "PIP_ONLY_BINARY=ninja DEPENDS_CACHE_DIR=${{ env.DEPENDS_CACHE_DIR }} NATIVE_DEPS_MODE=${{ steps.native_mode.outputs.effective }}"
-
-          CIBW_BEFORE_ALL_LINUX: "cd {package} && DEPENDS_CACHE_DIR=/project/depends-cache/${{ matrix.os }} NATIVE_DEPS_MODE=${{ steps.native_mode.outputs.effective }} bash build-linux.sh"
-          CIBW_BEFORE_ALL_MACOS: "DEPENDS_CACHE_DIR=${{ env.DEPENDS_CACHE_DIR }} NATIVE_DEPS_MODE=${{ steps.native_mode.outputs.effective }} bash build-macos.sh"
-          CIBW_BEFORE_ALL_WINDOWS: " "
-
-          # Ensure delocate uses the same archs; tag will match MACOSX_DEPLOYMENT_TARGET
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} {wheel}"
-
-          # Python versions
-          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
-          CIBW_SKIP: "*-musllinux_*"
-
-        with:
-          output-dir: wheelhouse
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-${{ matrix.os }}
-          path: ./wheelhouse/*.whl
-
-      - name: Native cache directory contents
-        if: always()
+          ALLOW_PRE: ${{ inputs.allow_prerelease }}
         run: |
-          echo "DEPENDS_CACHE_DIR=${DEPENDS_CACHE_DIR}"
-          ls -la "${DEPENDS_CACHE_DIR}" || true
+          python3 - <<'PY'
+          import os, re, tomllib
+          v = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          if re.search(r"\.dev\d*$|\+", v):
+              raise SystemExit(f"refusing to publish development/local version {v}")
+          if re.search(r"(a|b|rc)\d+$", v) and os.environ["ALLOW_PRE"] != "true":
+              raise SystemExit(f"{v} is a pre-release; set allow_prerelease to publish it")
+          print("publishing", v)
+          PY
 
-      - name: Check native cache payload
-        if: always()
-        id: native_cache_payload
-        run: |
-          if find "${DEPENDS_CACHE_DIR}" -mindepth 1 -print -quit | grep -q .; then
-            echo "has_files=true" >> "$GITHUB_OUTPUT"
-            echo "Native cache payload present"
-          else
-            echo "has_files=false" >> "$GITHUB_OUTPUT"
-            echo "Native cache payload missing (directory is empty)"
-          fi
-
-      - name: Save native dependency cache
-        if: always() && steps.native_deps_cache.outputs.cache-hit != 'true' && steps.native_cache_payload.outputs.has_files == 'true'
-        uses: actions/cache/save@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ${{ env.DEPENDS_CACHE_DIR }}
-          key: native-deps-${{ env.NATIVE_DEPS_CACHE_VERSION }}-${{ matrix.os }}-${{ hashFiles('build-linux.sh', 'build-macos.sh', 'CMakeLists.txt.GITHUB', 'CMakeLists.txt.MAC_x86', 'pyproject.toml') }}
+          pattern: wheels-*
+          path: wheelhouse
+          merge-multiple: true
 
-      - name: Publish to PyPI
+      - run: python3 -m pip install twine
+
+      - name: Upload
         run: twine upload wheelhouse/*.whl --verbose --skip-existing
         env:
           TWINE_USERNAME: __token__

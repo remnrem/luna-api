@@ -6,6 +6,9 @@ WORKDIR /build
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LIGHTGBM_REF=v4.6.0
+# lunapi 1.9 needs the luna-base 1.9 native API; pin a commit for reproducible images
+ARG LUNA_BASE_REF=luna-2.0-dev
+ARG LUNA_API_REF=luna-2.0-dev
 
 RUN apt-get update \
  && apt-get install -y git g++ less emacs nano wget micro libomp5 cmake fftw3-dev libomp-dev
@@ -52,7 +55,13 @@ ADD "https://www.random.org/cgi-bin/randbyte?nbytes=10&format=h" skipcache
 RUN cd /build \
  && git clone https://github.com/remnrem/luna-base.git \
  && cd luna-base \
- && make -j 2 LGBM=1 LGBM_PATH=/build/LightGBM \
+ && git checkout --detach "${LUNA_BASE_REF}" \
+ && git rev-parse HEAD > /build/luna-base-revision \
+ && python3 scripts/ci/build_duckdb.py --prefix /usr/local/duckdb \
+      --source /build/duckdb-source --build-dir /build/duckdb-build \
+      --generator "Unix Makefiles" --jobs 2 --no-shared \
+ && rm -rf /build/duckdb-build /build/duckdb-source \
+ && make -j 2 LGBM=1 LGBM_PATH=/build/LightGBM DUCKDB=1 DUCKDB_PATH=/usr/local/duckdb \
  && ln -s /build/luna-base/luna /usr/local/bin/luna \
  && ln -s /build/luna-base/destrat /usr/local/bin/destrat \
  && ln -s /build/luna-base/behead /usr/local/bin/behead \
@@ -61,9 +70,9 @@ RUN cd /build \
 
 
 # make lunapi 
-RUN pip install pandas matplotlib plotly ipywidgets \
+RUN pip install "pandas<3" matplotlib plotly ipywidgets pyarrow \
  && cd /build \
- && git clone https://github.com/remnrem/luna-api.git \
+ && git clone --branch "${LUNA_API_REF}" https://github.com/remnrem/luna-api.git \
  && cd luna-api \
  && cp CMakeLists.txt.docker CMakeLists.txt \
  && pip install . 

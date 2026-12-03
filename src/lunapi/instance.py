@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import lunapi.lunapi0 as _luna
 from lunapi.parallel import coerce_strata as _coerce_strata
+from lunapi.resultdb import columns_to_frame as _columns_to_frame
 
 import pandas as pd
 import numpy as np
@@ -713,10 +714,7 @@ class inst:
         """
         if ( self.empty_result_set() ): return None
         strata = _coerce_strata( self.edf.strata(), cmd, strata )
-        r = self.edf.table( cmd , strata )
-        t = pd.DataFrame( r[1] ).T
-        t.columns = r[0]
-        return t
+        return _columns_to_frame( self.edf.table_columns( cmd , strata ) )
 
     #------------------------------------------------------------------------
 

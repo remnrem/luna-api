@@ -29,8 +29,41 @@ set_target_properties(luna PROPERTIES
     IMPORTED_LOCATION "${LUNA_LIB_PATH}"
 )
 
+# DuckDB result output: an MSVC (/MD) static SDK staged in depends/duckdb by the
+# Windows workflow (never the MinGW/UCRT64 archive used by the luna-base CLI).
+# libluna.lib does not embed it; link it after libluna.
+set(LUNAPI_DUCKDB_DEFAULT ON)
+if(DEFINED ENV{LUNAPI_DUCKDB} AND "$ENV{LUNAPI_DUCKDB}" STREQUAL "0")
+  set(LUNAPI_DUCKDB_DEFAULT OFF)
+endif()
+option(LUNAPI_DUCKDB "Link the static DuckDB SDK used by libluna" ${LUNAPI_DUCKDB_DEFAULT})
+set(LUNA_DUCKDB_FLAG "")
+if(EXISTS "${CMAKE_SOURCE_DIR}/depends/libluna-duckdb")
+  file(STRINGS "${CMAKE_SOURCE_DIR}/depends/libluna-duckdb" LUNA_DUCKDB_FLAG LIMIT_COUNT 1)
+  string(STRIP "${LUNA_DUCKDB_FLAG}" LUNA_DUCKDB_FLAG)
+  if((LUNAPI_DUCKDB AND NOT LUNA_DUCKDB_FLAG) OR (NOT LUNAPI_DUCKDB AND LUNA_DUCKDB_FLAG))
+    message(FATAL_ERROR "libluna.lib DUCKDB=${LUNA_DUCKDB_FLAG} differs from LUNAPI_DUCKDB")
+  endif()
+endif()
+
 pybind11_add_module( lunapi0 src/lunapi/lunapi0.cpp )
 target_link_libraries( lunapi0 PRIVATE luna)
+if(LUNAPI_DUCKDB)
+  set(DUCKDB_SDK "${CMAKE_SOURCE_DIR}/depends/duckdb")
+  if(NOT EXISTS "${DUCKDB_SDK}/lib/duckdb_static.lib" OR NOT EXISTS "${DUCKDB_SDK}/include/luna_duckdb_static.h")
+    message(FATAL_ERROR "MSVC DuckDB SDK with static extension registry not found at ${DUCKDB_SDK}")
+  endif()
+  add_library(lunapi_duckdb STATIC IMPORTED GLOBAL)
+  set_target_properties(lunapi_duckdb PROPERTIES
+    IMPORTED_LOCATION "${DUCKDB_SDK}/lib/duckdb_static.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${DUCKDB_SDK}/include"
+    INTERFACE_COMPILE_DEFINITIONS "DUCKDB_STATIC_BUILD;LUNA_DUCKDB_STATIC_EXTENSIONS"
+    INTERFACE_LINK_LIBRARIES "ws2_32;rstrtmgr;bcrypt")
+  target_link_libraries(lunapi0 PRIVATE lunapi_duckdb)
+  target_compile_definitions(lunapi0 PRIVATE HAS_DUCKDB)
+endif()
+target_compile_options(lunapi0 PRIVATE /utf-8)
+target_compile_definitions(lunapi0 PRIVATE "LUNAPI_LUNA_BASE_REVISION=\"$ENV{LUNA_BASE_REVISION}\"")
 install(TARGETS lunapi0 LIBRARY DESTINATION lunapi )
 
 install(FILES

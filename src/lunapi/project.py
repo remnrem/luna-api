@@ -41,7 +41,12 @@ except ImportError:
 
 from .resources import resources, lp_version, _pops_coda_args
 from .parallel import coerce_strata as _coerce_strata
+from .resultdb import columns_to_frame as _columns_to_frame
 from .results import tables, cmdfile
+
+
+# Explicitly empty ID selection (native APIs treat an empty set as "everyone").
+from .resultdb import NO_IDS as _NO_IDS  # noqa: E402
 
 
 def _coerce_var_value(value):
@@ -70,9 +75,16 @@ class proj:
     # single static engine class
     eng = _luna.inaugurate()
 
+    # A lazily imported result database (resultdb.StoredResults), shared like
+    # the engine. It stands in for the engine's result cache until something
+    # fills that cache (proc, eval, an eager import, ...).
+    _stored = None
+
     def __init__(self, verbose = True ):
         self.n = 0
-        if verbose: print( "initiated lunapi",lp_version,proj.eng ,"\n" )
+        if verbose:
+            luna_version = _luna.version().split()[0]
+            print(f"initiated lunapi v{lp_version}, luna {luna_version}")
         self.silence( False )
         self.eng = _luna.inaugurate()
 
@@ -131,8 +143,11 @@ class proj:
           Path to a Luna sample-list file.  If omitted, returns the
           current in-memory sample list.
         path : str, optional
-          If provided, sets the ``path`` project variable before reading so
-          that relative EDF paths in *filename* are resolved correctly.
+          Folder prepended to relative EDF/annotation paths in *filename*
+          (a trailing separator is added if missing). It applies to this
+          read only: omitting it is the same as ``path=""``, so relative
+          paths are used as written and no path from an earlier call (or an
+          earlier ``var('path', ...)``) carries over.
         df : bool, optional
           When returning the in-memory list, wrap it in a
           ``pandas.DataFrame`` with columns ``['ID', 'EDF', 'Annotations']``
@@ -155,10 +170,15 @@ class proj:
                 sl.index += 1
             return sl
 
-        # set path?
-        if path is not None:
+        # The native project path persists for the process (reinit() and
+        # clear_vars() do not reset it), so always set it explicitly: no
+        # path means "" (relative entries used as written).
+        path = "" if path is None else os.path.expanduser( os.fspath( path ) )
+        if path and not path.endswith( ( "/", os.sep ) ):
+            path += os.sep
+        if path:
             print( "setting path to " , path )
-            self.var( 'path' , path )
+        self.var( 'path' , path )
 
         # read sample list from file, after clearing anything present
         proj.eng.clear()
@@ -611,25 +631,196 @@ class proj:
 
     #------------------------------------------------------------------------
 
-    def import_db(self,f,s=None):
-        """Import a Luna *destrat*-style output database into the result store.
+    def import_db(self, f, s=None, load=False, force=False):
+        """Import a Luna result database as the project's results.
+
+        By default this is lazy: only the database's catalog (its
+        command/strata tables and their sizes) is read, which is fast for any
+        file size. :meth:`strata`, :meth:`commands` and :meth:`variables`
+        answer from the catalog; :meth:`table` reads just the table asked
+        for. The format (SQLite or typed DuckDB) is detected from the file
+        header, not its name.
 
         Parameters
         ----------
-        f : str
-          Path to a Luna output database file (``*.db``).
-        s : str or list of str, optional
-          If provided, import only the individuals whose IDs match *s*.
+        f : str or path-like
+          Path to a Luna result database.
+        s : str or iterable of str, optional
+          IDs to import. ``None`` (default) imports everyone; a single
+          string is one ID; an empty collection imports nobody (and leaves
+          an empty result store).
+        load : bool, optional
+          ``True`` loads every table into the engine's in-memory result
+          store now (the lunapi 1.x behaviour). It is checked against
+          :data:`lunapi.resultdb.LOAD_LIMIT` first.
+        force : bool, optional
+          With ``load=True``, load even above the limit.
 
         Returns
         -------
-        object
-          Status value returned by the C++ backend.
+        list of str
+          IDs that were imported (present in the file and selected).
+
+        Raises
+        ------
+        FileNotFoundError
+          If *f* does not exist.
+        lunapi.resultdb.ResultSizeError
+          ``load=True`` above the limit (nothing is loaded).
+
+        Notes
+        -----
+        A lazy import reads the file again on each :meth:`table` call: the
+        file must stay in place and unchanged (a change raises
+        :class:`lunapi.resultdb.ResultChangedError`). It is never held open.
+        Running commands (:meth:`proc`, :meth:`eval`) replaces the imported
+        results, as before. Rows come as stored unless
+        ``table(..., sort=True)`` is asked for.
+
+        Importing does not copy the database: variables or tables that never
+        received a value, and execution history, are not reconstructed.
         """
-        if s is None:
-            return proj.eng.import_db(f)
-        else:
-            return proj.eng.import_db_subset(f,s)
+        from .resultdb import StoredResults, check_load, existing_input, normalize_ids
+        path = existing_input(f)
+        ids = normalize_ids(s)
+        if load:
+            if not force:
+                src = StoredResults(path, ids)
+                check_load(f"import_db(load=True) of {path}", sum(t["rows"] for t in src._tables.values()),
+                           src.total_cells(), hint="")
+            proj._stored = None
+            if ids is None:
+                return proj.eng.import_db(path)
+            if not ids:
+                # The native API treats an empty set as "all"; a selection that
+                # matches no-one yields an empty store, as requested here.
+                return proj.eng.import_db_subset(path, {_NO_IDS})
+            return proj.eng.import_db_subset(path, set(ids))
+        src = StoredResults(path, ids)
+        # empty the engine's result cache (an import selecting nobody), quietly
+        silenced = self.is_silenced()
+        self.silence(True, False)
+        try:
+            proj.eng.import_db_subset(path, {_NO_IDS})
+        finally:
+            self.silence(silenced, False)
+        proj._stored = src
+        if not silenced:
+            print(f"  indexed {len(src.pairs())} tables on {len(src.ids)} individuals "
+                  f"from {path} (tables are read when requested)")
+        return list(src.ids)
+
+    def _results(self):
+        """The lazily imported database, while it still stands for the result store."""
+        src = proj._stored
+        if src is not None and len(proj.eng.strata()) != 0:
+            proj._stored = src = None   # the engine's cache was refilled
+        return src
+
+    #------------------------------------------------------------------------
+
+    def output_attach(self, path, format=None):
+        """Send subsequent file evaluation (``eval_file``) to a new result database.
+
+        Parameters
+        ----------
+        path : str or path-like
+          Output file. An existing file is **replaced**; append is not
+          supported. The format is never inferred from the suffix.
+        format : {'duckdb', 'sqlite'}, optional
+          Defaults to ``'duckdb'`` (lunapi 1.9). ``'sqlite'`` writes the
+          original Luna SQLite database. The value is validated before the
+          destination is touched.
+
+        Notes
+        -----
+        If an evaluation fails while writing, the native writer rolls back
+        that subject, keeps earlier subjects and *closes* the output. Call
+        :meth:`output_attach` again only for a new file: attaching replaces
+        the destination, so it cannot be used to resume the same file.
+        """
+        from .resultdb import output_path, resolve_format
+        fmt = resolve_format(format)
+        proj.eng.output_attach(output_path(path), fmt)
+        return self
+
+    def output_plaintext(self, folder):
+        """Send subsequent file evaluation to per-individual plain-text tables."""
+        from .resultdb import normalize_path
+        proj.eng.output_plaintext(normalize_path(folder))
+        return self
+
+    def output_close(self):
+        """Close and flush any attached file output (safe to call repeatedly)."""
+        proj.eng.output_close()
+
+    def output(self, path, format=None):
+        """Context manager: attach result output on entry and close it on exit.
+
+        >>> with p.output('run.db'):
+        ...     for i in range(p.nobs()):
+        ...         p.inst(i).edf.eval_file('STATS')
+        """
+        import contextlib
+
+        @contextlib.contextmanager
+        def _attached():
+            self.output_attach(path, format)
+            try:
+                yield self
+            finally:
+                proj.eng.output_close()
+
+        return _attached()
+
+    def write_db(self, path, tables=None, format=None, id=".", file="."):
+        """Write result tables to a new result database (replacing *path*).
+
+        Parameters
+        ----------
+        path : str or path-like
+          Output database.
+        tables : ProcResult, dict, optional
+          Tables to write: a :class:`~lunapi.parallel.ProcResult`, a mapping
+          of ``'CMD: STRATA'`` or ``(cmd, strata)`` keys to DataFrames, or the
+          native ``{cmd: {strata: (columns, data)}}`` form. Defaults to the
+          project's current result store.
+        format : {'duckdb', 'sqlite'}, optional
+          Defaults to ``'duckdb'`` (lunapi 1.9).
+        id, file : str, optional
+          Fallback subject ID / source file for rows without an ID.
+
+        Notes
+        -----
+        Every table needs a text ``ID`` column and its strata factor columns
+        (in any position). Interval tables use ``T1``/``T2`` endpoints in
+        native time-points (not seconds). Booleans and 64-bit integers are
+        kept exactly; missing values (None, NaN, pandas.NA) are not written.
+        Unknown formats and malformed tables raise before the file is touched.
+        """
+        from .resultdb import output_path, resolve_format, tables_to_native
+        fmt = resolve_format(format)
+        out = output_path(path)
+        src = self._results() if tables is None else None
+        if src is not None:
+            from .resultdb import check_load
+            check_load(f"write_db of the imported {src.path}",
+                       sum(t["rows"] for t in src._tables.values()), src.total_cells())
+            tables = {(c, st): src.table(c, st, force=True) for c, st in src.pairs()}
+        native = tables_to_native(proj.eng.tables() if tables is None else tables)
+        proj.eng.write_db(out, str(id), str(file), native, fmt)
+        return out
+
+    def export_parquet(self, database, output, command, strata="BL", variables=None, ids=None, sort=False):
+        """Export one stored table to Parquet; prefer :meth:`lunapi.destrat.destrat.export_table`.
+
+        Kept for compatibility: this is file-to-file and does not use or
+        change the project (sample list, variables or result cache). It is
+        the same as ``lp.destrat(database).export_table(output, command,
+        strata, variables, ids, sort)``.
+        """
+        from .resultdb import export_table
+        return export_table(database, output, command, strata, variables, ids, sort)
 
     #------------------------------------------------------------------------
 
@@ -692,6 +883,7 @@ class proj:
         ProcResult
         """
         from .parallel import ProcResult, _errors_frame, _stdout_frame, _records_frame
+        proj._stored = None
 
         if n1 is None and n2 is None:
             proj.eng.eval(cmdstr)
@@ -732,7 +924,8 @@ class proj:
     def proc_parallel(self, cmdstr, workers=None, batch_size=None, params=None,
                             param_file=None, strict=False, progress=True,
                             out_db=None, out_text=None, in_memory=None,
-                            n1=None, n2=None, ids=None, skip=None):
+                            n1=None, n2=None, ids=None, skip=None,
+                            db_format=None):
         """Evaluate Luna commands across the sample list using worker processes.
 
         This is intended for file-backed project sample lists.  Each worker
@@ -776,6 +969,12 @@ class proj:
         skip : str or list of str, optional
           Exclude individuals whose ID appears in this list.  A plain
           string is split on whitespace.  Mirrors Luna's ``skip=`` option.
+        out_db : str or path-like, optional
+          Write results to result databases instead of memory: one database
+          per worker slice, ``<out_db>-<slice>.db`` (either format: it is
+          read from the file header). Never more than one writer process per file.
+        db_format : {'duckdb', 'sqlite'}, optional
+          Format of *out_db* databases; defaults to ``'duckdb'`` (lunapi 1.9).
 
         Returns
         -------
@@ -801,6 +1000,7 @@ class proj:
             n2=n2,
             ids=ids,
             skip=skip,
+            db_format=db_format,
         )
 
     #------------------------------------------------------------------------
@@ -808,7 +1008,7 @@ class proj:
     def procn(self, cmdstr, workers=None, batch_size=None, params=None,
              param_file=None, strict=False, progress=True,
              out_db=None, out_text=None, in_memory=None,
-             n1=None, n2=None, ids=None, skip=None):
+             n1=None, n2=None, ids=None, skip=None, db_format=None):
         """Evaluate Luna commands across the sample list using N worker processes.
 
         Convenience alias for :meth:`proc_parallel`.
@@ -829,6 +1029,7 @@ class proj:
             "n2": n2,
             "ids": ids,
             "skip": skip,
+            "db_format": db_format,
         }
         kwargs.update({key: value for key, value in optional.items() if value is not None})
         return self.proc_parallel(cmdstr, **kwargs)
@@ -871,7 +1072,8 @@ class proj:
         pandas.DataFrame
           Single-column DataFrame with column ``'Command'``.
         """
-        t = pd.DataFrame( proj.eng.commands() )
+        src = self._results()
+        t = pd.DataFrame( src.commands() if src is not None else proj.eng.commands() )
         t.columns = ["Command"]
         return t
 
@@ -885,6 +1087,9 @@ class proj:
         bool
           ``True`` when no results are stored; ``False`` otherwise.
         """
+        src = self._results()
+        if src is not None:
+            return len( src.pairs() ) == 0
         return len( proj.eng.strata()  ) == 0
 
     #------------------------------------------------------------------------
@@ -900,13 +1105,14 @@ class proj:
         """
 
         if self.empty_result_set(): return None
-        t = pd.DataFrame( proj.eng.strata() )
+        src = self._results()
+        t = pd.DataFrame( src.pairs() if src is not None else proj.eng.strata() )
         t.columns = ["Command","Strata"]
         return t
 
     #------------------------------------------------------------------------
 
-    def table( self, cmd , strata = 'BL' ):
+    def table( self, cmd , strata = 'BL', force = False, sort = False ):
         """Return a specific output table as a DataFrame.
 
         Parameters
@@ -917,17 +1123,30 @@ class proj:
           Stratum label for the desired table (e.g. ``'CH_F'``, ``'E'``).
           Defaults to ``'BL'`` (baseline / un-stratified).
 
+        force : bool, optional
+          For a lazily imported database (:meth:`import_db`), read the
+          table even if it exceeds :data:`lunapi.resultdb.LOAD_LIMIT`.
+        sort : bool, optional
+          For a lazily imported database, order rows by ID and then the
+          factor columns. By default rows come as stored (no sorting cost).
+
         Returns
         -------
         pandas.DataFrame or None
           Result table, or ``None`` if the result store is empty.
+
+        Raises
+        ------
+        lunapi.resultdb.ResultSizeError
+          A lazily imported table above the load limit (without *force*).
         """
         if self.empty_result_set(): return None
+        src = self._results()
+        if src is not None:
+            strata = _coerce_strata( src.pairs(), cmd, strata )
+            return src.table( cmd, strata, force=force, sort=sort )
         strata = _coerce_strata( proj.eng.strata(), cmd, strata )
-        r = proj.eng.table( cmd , strata )
-        t = pd.DataFrame( r[1] ).T
-        t.columns = r[0]
-        return t
+        return _columns_to_frame( proj.eng.table_columns( cmd , strata ) )
 
     #------------------------------------------------------------------------
 
@@ -948,6 +1167,9 @@ class proj:
           the result store is empty.
         """
         if self.empty_result_set(): return None
+        src = self._results()
+        if src is not None:
+            return src.columns( cmd, _coerce_strata( src.pairs(), cmd, strata ) )
         return proj.eng.vars( cmd , strata )
 
 

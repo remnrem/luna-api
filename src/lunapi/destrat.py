@@ -19,12 +19,15 @@
 #
 #    --------------------------------------------------------------------
 
-"""Direct reader for Luna STOUT output databases (.db files).
+"""Reader for Luna result databases (SQLite or typed DuckDB).
 
-Provides :class:`destrat`, a pure-Python / SQLite reader that replicates
-the functionality of the ``destrat`` command-line tool without subprocess
-overhead.  One or more ``.db`` files (glob patterns accepted) are opened
-read-only, and data can be extracted as tidy pandas DataFrames.
+:class:`destrat` provides the query functionality of the ``destrat``
+command-line tool without a subprocess. One or more databases (glob patterns
+accepted, and SQLite and DuckDB files may be mixed) are opened read-only and
+queried through Luna's native reader adapters: projections and subject /
+variable / stratum filters are applied by the native backend, and only the
+requested logical table is returned. Each file's format is detected from its
+header, never from its name.
 
 Example usage::
 
@@ -35,154 +38,107 @@ Example usage::
     df = db.get('+PSD', r=['B', 'CH'])            # all PSD vars, all levels
     df = db.get('+PSD', r='B/ALPHA,SIGMA CH', v=['PSD'])  # destrat-style
     df = db.get('+PSD', r={'B': ['ALPHA','SIGMA'], 'CH': None}, v=['PSD'])
-    df = db.get('STATS')                          # baseline (no row factors)
+    df = db.get('STATS', r='E CH')                # epoch-level rows
+    db.to_parquet('psd.parquet', '+PSD', r='CH F', v='PSD')
+
+Semantics
+---------
+* The requested factor set (``r`` plus ``c``, including ``E``/``T``) must
+  match one command table exactly, as in native destrat. Inputs without such
+  a table are skipped; if none match, a warning is issued and an empty
+  DataFrame returned.
+* Values from several inputs are merged; for a repeated cell the later
+  emission wins (repeated writes are undefined usage: use tags instead).
+* Missing and not-written values are the same: they are ``NA``. Text values
+  (including ``"NA"`` or dates) are returned verbatim, never guessed.
+* Columns keep native types: integers are ``int64`` (``Int64`` when some are
+  missing), reals ``float64``, booleans ``bool``/``boolean`` and text
+  ``object``. SQLite stores whole-valued reals as integers and has no
+  boolean type, so the same query can yield ``int64`` from SQLite where a
+  typed DuckDB file yields ``float64``/``bool``.
+* ``T`` interval rows are labelled ``START_STOP`` in native time-points.
 """
+
+from __future__ import annotations
 
 import glob
 import os
-import sqlite3
 import warnings
-from collections import defaultdict
+from collections import OrderedDict
 
 import pandas as pd
 
+import lunapi.lunapi0 as _luna
+
+from .resultdb import (
+    FormatUnavailableError,
+    column_series,
+    detect_format,
+    normalize_ids,
+    normalize_path,
+    output_path,
+)
+
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# Selection helpers
 # ---------------------------------------------------------------------------
 
 def _parse_r(r):
-    """Return {factor_name: set_of_levels_or_None} from any supported input.
+    """Return an ordered ``{factor_name: set_of_levels_or_None}``.
 
     Accepted forms:
-      - None                        → {} (no factor filtering)
-      - list  ['B', 'CH']           → all levels of each factor
+      - None                        -> {} (no factors)
+      - list  ['B', 'CH']           -> all levels of each factor
       - dict  {'B': ['A','S'], 'CH': None}
-      - str   'B/ALPHA,SIGMA CH'    → destrat-style
+      - str   'B/ALPHA,SIGMA CH'    -> destrat-style
     """
     if r is None:
-        return {}
+        return OrderedDict()
     if isinstance(r, dict):
-        return {k: (set(v) if v is not None else None) for k, v in r.items()}
+        out = OrderedDict()
+        for k, v in r.items():
+            if v is None:
+                out[str(k)] = None
+            elif isinstance(v, str):
+                out[str(k)] = {v}
+            else:
+                out[str(k)] = {str(x) for x in v}
+        return out
     if isinstance(r, str):
         r = r.split()
-    # list of tokens, each 'FAC' or 'FAC/L1,L2'
-    result = {}
+    result = OrderedDict()
     for token in r:
-        parts = token.split('/', 1)
+        parts = str(token).split('/', 1)
         fac = parts[0]
-        levels = set(parts[1].split(',')) if len(parts) > 1 else None
-        result[fac] = levels
+        if not fac:
+            raise ValueError(f"invalid factor specification: {token!r}")
+        if fac in result:
+            raise ValueError(f"factor {fac!r} given more than once")
+        result[fac] = set(parts[1].split(',')) if len(parts) > 1 else None
     return result
 
 
-def _placeholders(n):
-    return ','.join('?' * n)
+def _command_name(cmd):
+    if cmd is None:
+        return ""
+    name = str(cmd).strip()
+    if name.startswith('[') and name.endswith(']'):
+        name = name[1:-1]
+    return name.lstrip('+#')
 
 
-def _maybe_numeric(series):
-    """Return a numeric Series when all non-missing values are numeric.
-
-    SQLite stores strata levels as text, including intrinsically numeric
-    factors such as frequency.  Treat textual NA/NaN markers as missing for
-    this check, but preserve the original Series if any other text is present.
-    """
-    text = series.astype("string").str.strip().str.casefold()
-    cleaned = series.mask(text.isin(("na", "nan")))
-    numeric = pd.to_numeric(cleaned, errors="coerce")
-    present = cleaned.notna()
-    if numeric[present].notna().all():
-        return numeric
-    return series
-
-
-# ---------------------------------------------------------------------------
-# Per-file metadata cache
-# ---------------------------------------------------------------------------
-
-class _DBMeta:
-    """Load and cache all metadata tables from one .db file."""
-
-    __slots__ = (
-        'path',
-        'factors',      # factor_id  -> factor_name
-        'factor_ids',   # factor_name -> factor_id
-        'variables',    # variable_id -> variable_name
-        'var_ids',      # variable_name -> variable_id
-        'individuals',  # indiv_id   -> indiv_name
-        'ind_ids',      # indiv_name -> indiv_id
-        'commands',     # cmd_id     -> cmd_name
-        'strata_map',   # strata_id  -> {factor_name: level_name}
-        'fset_index',   # frozenset(factor_names) -> [strata_id, ...]
-    )
-
-    def __init__(self, path):
-        self.path = path
-        self.factors = {}
-        self.factor_ids = {}
-        self.variables = {}
-        self.var_ids = {}
-        self.individuals = {}
-        self.ind_ids = {}
-        self.commands = {}
-        self.strata_map = {}
-        self.fset_index = defaultdict(list)
-        self._load()
-
-    def _load(self):
-        con = sqlite3.connect(f'file:{self.path}?mode=ro', uri=True)
-        try:
-            cur = con.cursor()
-
-            for fid, fname in cur.execute("SELECT factor_id, factor_name FROM factors"):
-                self.factors[fid] = fname
-                self.factor_ids[fname] = fid
-
-            for vid, vname in cur.execute("SELECT variable_id, variable_name FROM variables"):
-                self.variables[vid] = vname
-                self.var_ids[vname] = vid
-
-            for iid, iname in cur.execute("SELECT indiv_id, indiv_name FROM individuals"):
-                self.individuals[iid] = iname
-                self.ind_ids[iname] = iid
-
-            for cid, cname in cur.execute("SELECT cmd_id, cmd_name FROM commands"):
-                self.commands[cid] = cname
-
-            # Build strata_map: strata_id -> {factor_name: level_name}
-            for sid, fname, lname in cur.execute("""
-                SELECT s.strata_id, f.factor_name, l.level_name
-                FROM strata s
-                JOIN levels l ON s.level_id = l.level_id
-                JOIN factors f ON l.factor_id = f.factor_id
-            """):
-                if sid not in self.strata_map:
-                    self.strata_map[sid] = {}
-                self.strata_map[sid][fname] = lname
-
-            # Index by factor-set
-            for sid, fac_lvl in self.strata_map.items():
-                fset = frozenset(fac_lvl.keys())
-                self.fset_index[fset].append(sid)
-
-        finally:
-            con.close()
-
-    def resolve_strata(self, required_fset, r_filter):
-        """Return list of strata_ids matching required_fset and level filters."""
-        candidates = self.fset_index.get(required_fset, [])
-        if not r_filter:
-            return list(candidates)
-        result = []
-        for sid in candidates:
-            fac_lvl = self.strata_map[sid]
-            ok = all(
-                allowed is None or fac_lvl.get(fac) in allowed
-                for fac, allowed in r_filter.items()
-            )
-            if ok:
-                result.append(sid)
-        return result
+def _resolve_files(pattern):
+    items = pattern if isinstance(pattern, (list, tuple)) else [pattern]
+    files = []
+    for p in items:
+        p = normalize_path(p)
+        # an existing path is used as given (it may contain glob characters)
+        matches = [p] if os.path.isfile(p) else sorted(glob.glob(p))
+        for f in matches:
+            if os.path.isfile(f) and f not in files:
+                files.append(f)
+    return files
 
 
 # ---------------------------------------------------------------------------
@@ -190,13 +146,12 @@ class _DBMeta:
 # ---------------------------------------------------------------------------
 
 class destrat:
-    """Read one or more Luna STOUT output databases.
+    """Read one or more Luna result databases (SQLite and/or DuckDB).
 
     Parameters
     ----------
-    pattern : str or list of str
-        Glob pattern, single path, or list of paths/patterns pointing to
-        Luna ``.db`` files.
+    pattern : str, path-like, or list of these
+        Glob pattern(s) or path(s) of Luna result databases.
 
     Examples
     --------
@@ -205,446 +160,261 @@ class destrat:
     >>> db.get('+PSD', r=['B', 'CH'], v=['PSD'])
     >>> db.get('+PSD', r='B/ALPHA,SIGMA CH', v=['PSD'])
     >>> db.get('+PSD', r={'B': ['ALPHA','SIGMA'], 'CH': None})
-    >>> db.get('STATS')
+    >>> db.get('STATS', r='CH')
+
+    Notes
+    -----
+    A reader is independent of the computation engine: queries never touch
+    the project's result store or attached output. Close a database that is
+    being written (``proj.output_close()``) before reading it.
     """
 
-    def __init__(self, pattern):
-        if isinstance(pattern, (list, tuple)):
-            files = []
-            for p in pattern:
-                files.extend(sorted(glob.glob(os.path.expanduser(str(p)))))
-        else:
-            files = sorted(glob.glob(os.path.expanduser(str(pattern))))
-
-        files = [f for f in files if os.path.isfile(f)]
+    def __init__(self, pattern, verbose=None):
+        files = _resolve_files(pattern)
         if not files:
-            raise FileNotFoundError(f"No .db files found matching: {pattern!r}")
-
+            raise FileNotFoundError(f"No result databases found matching: {pattern!r}")
+        formats = {}
+        for f in files:
+            fmt = detect_format(f)
+            if fmt not in ("sqlite", "duckdb"):
+                raise ValueError(f"{f} is neither an SQLite nor a DuckDB Luna results database")
+            if not _luna.result_can_read(fmt):
+                raise FormatUnavailableError(f"{f} is a DuckDB database; this build has no DuckDB support")
+            formats[f] = fmt
         self._files = files
-        if len(files) > 1:
+        self._formats = formats
+        self._info = {}
+        if verbose or (verbose is None and len(files) > 1):
             print(f"attaching {len(files)} databases")
 
-        self._meta = {f: _DBMeta(f) for f in files}
+    # ------------------------------------------------------------------
+    # Metadata
+    # ------------------------------------------------------------------
 
-    # ------------------------------------------------------------------
-    # Public interface
-    # ------------------------------------------------------------------
+    def _inspect(self, f, tables=True):
+        info = self._info.get(f)
+        if info is None or (tables and info.get("_tables") is not True):
+            info = dict(_luna.result_inspect(f, tables))
+            info["_tables"] = tables
+            self._info[f] = info
+        return info
+
+    @property
+    def files(self):
+        """List of resolved database paths."""
+        return list(self._files)
+
+    @property
+    def formats(self):
+        """``{path: 'sqlite' | 'duckdb'}``, detected from file headers."""
+        return dict(self._formats)
+
+    def ids(self):
+        """Individual IDs across all databases (first-seen order)."""
+        seen = OrderedDict()
+        for f in self._files:
+            for i in self._inspect(f, tables=False)["ids"]:
+                seen.setdefault(i, None)
+        return list(seen)
+
+    def commands(self):
+        """Command names across all databases (first-seen order)."""
+        seen = OrderedDict()
+        for f in self._files:
+            for c in self._inspect(f, tables=False)["commands"]:
+                seen.setdefault(c, None)
+        return list(seen)
 
     def tables(self):
-        """Summary of all command/strata/variable combinations across all databases.
+        """Summary of command/factor tables and their variables, across all databases.
 
         Returns
         -------
         pandas.DataFrame
-            Columns: ``CMD``, ``FACTORS``, ``N_VARS``, ``VARIABLES``
+            Columns: ``CMD``, ``FACTORS`` (comma-separated, sorted; ``E``/``T``
+            included where present), ``N_VARS``, ``VARIABLES``. Baseline values
+            without a command are listed with ``CMD == 'NA'``.
         """
-        rows = []
-        seen = set()
-
-        for f, meta in self._meta.items():
-            # Detect which strata have epoch/interval timepoints
-            con = sqlite3.connect(f'file:{f}?mode=ro', uri=True)
-            try:
-                cur = con.cursor()
-
-                # strata_id -> has_timepoints
-                has_tp = {}
-                for sid, has_t in cur.execute(
-                    "SELECT DISTINCT strata_id, (timepoint_id IS NOT NULL) FROM datapoints"
-                ):
-                    has_tp[sid] = has_tp.get(sid, False) or bool(has_t)
-
-                # variable_ids per strata_id
-                vars_by_strata = defaultdict(set)
-                for sid, vid in cur.execute(
-                    "SELECT DISTINCT strata_id, variable_id FROM datapoints"
-                ):
-                    vars_by_strata[sid].add(vid)
-            finally:
-                con.close()
-
-            # Group strata by (cmd, row-factors, has_timepoints)
-            group_vars = defaultdict(set)  # (cmd, factors_tuple, has_tp_flag) -> var_ids
-            for fset, sids in meta.fset_index.items():
-                cmd_facs = [fn for fn in fset if fn.startswith('_')]
-                row_facs = tuple(sorted(fn for fn in fset if not fn.startswith('_')))
-                cmd = cmd_facs[0][1:] if cmd_facs else 'NA'
-                tp_flag = any(has_tp.get(sid, False) for sid in sids)
-                key = (cmd, row_facs, tp_flag)
-                for sid in sids:
-                    group_vars[key].update(vars_by_strata.get(sid, set()))
-
-            for (cmd, row_facs, tp_flag), vid_set in sorted(group_vars.items()):
-                fac_list = list(row_facs)
-                if tp_flag:
-                    fac_list = ['E'] + fac_list  # put E first
-                factors_str = ','.join(fac_list)
-                key = (cmd, factors_str)
-                if key in seen:
-                    continue
-                seen.add(key)
-                var_names = sorted(meta.variables.get(vid, str(vid)) for vid in vid_set)
-                rows.append({
-                    'CMD': cmd,
-                    'FACTORS': factors_str,
-                    'N_VARS': len(var_names),
-                    'VARIABLES': ','.join(var_names),
-                })
-
-        # Baseline (NULL strata_id) — checked once across all files
-        baseline_vids = set()
-        baseline_meta = None
-        for f2, meta2 in self._meta.items():
-            con2 = sqlite3.connect(f'file:{f2}?mode=ro', uri=True)
-            try:
-                cur2 = con2.cursor()
-                for (vid,) in cur2.execute(
-                    "SELECT DISTINCT variable_id FROM datapoints WHERE strata_id IS NULL"
-                ):
-                    baseline_vids.add(vid)
-                    baseline_meta = meta2
-            finally:
-                con2.close()
-        if baseline_vids and baseline_meta is not None:
-            key = ('NA', '')
-            if key not in seen:
-                vnames = sorted(
-                    baseline_meta.variables.get(vid, str(vid)) for vid in baseline_vids
-                )
-                rows.append({
-                    'CMD': 'NA',
-                    'FACTORS': '',
-                    'N_VARS': len(vnames),
-                    'VARIABLES': ','.join(vnames),
-                })
-
+        groups = OrderedDict()
+        for f in self._files:
+            for t in self._inspect(f)["tables"]:
+                key = (t["command"] or "NA", ",".join(t["factors"]))
+                groups.setdefault(key, set()).update(t["variables"])
+        rows = [
+            {"CMD": cmd, "FACTORS": facs, "N_VARS": len(v), "VARIABLES": ",".join(sorted(v))}
+            for (cmd, facs), v in groups.items()
+        ]
         if not rows:
-            return pd.DataFrame(columns=['CMD', 'FACTORS', 'N_VARS', 'VARIABLES'])
-        return (
-            pd.DataFrame(rows)
-            .drop_duplicates(subset=['CMD', 'FACTORS'])
-            .sort_values(['CMD', 'FACTORS'])
-            .reset_index(drop=True)
-        )
+            return pd.DataFrame(columns=["CMD", "FACTORS", "N_VARS", "VARIABLES"])
+        return pd.DataFrame(rows).sort_values(["CMD", "FACTORS"]).reset_index(drop=True)
 
     def vars(self, cmd=None):
-        """List variables available in the database(s).
+        """List variables (``CMD``, ``VAR``), optionally for one command."""
+        d = self.dictionary(cmd)
+        if d.empty:
+            return pd.DataFrame(columns=["CMD", "VAR"])
+        return d[["CMD", "VAR"]].drop_duplicates().sort_values(["CMD", "VAR"]).reset_index(drop=True)
 
-        Parameters
-        ----------
-        cmd : str, optional
-            Filter to a single command (e.g. ``'PSD'``).  Leading ``+``/``#``
-            is stripped automatically.
-
-        Returns
-        -------
-        pandas.DataFrame
-            Columns: ``CMD``, ``VAR``
-        """
-        if cmd is not None:
-            cmd = cmd.lstrip('+#')
-
-        seen = set()
+    def dictionary(self, cmd=None):
+        """Variable dictionary: ``FILE``, ``CMD``, ``VAR``, ``LABEL``."""
+        name = _command_name(cmd) if cmd is not None else None
         rows = []
         for f in self._files:
-            con = sqlite3.connect(f'file:{f}?mode=ro', uri=True)
-            try:
-                cur = con.cursor()
-                if cmd is not None:
-                    cur.execute(
-                        "SELECT DISTINCT variable_name, command_name FROM variables"
-                        " WHERE command_name = ?",
-                        (cmd,),
-                    )
-                else:
-                    cur.execute(
-                        "SELECT DISTINCT variable_name, command_name FROM variables"
-                    )
-                for vname, cname in cur.fetchall():
-                    k = (cname, vname)
-                    if k not in seen:
-                        seen.add(k)
-                        rows.append({'CMD': cname, 'VAR': vname})
-            finally:
-                con.close()
+            for v in self._inspect(f, tables=False)["variables"]:
+                if name is not None and v["command"] != name:
+                    continue
+                rows.append({"FILE": f, "CMD": v["command"], "VAR": v["variable"], "LABEL": v["label"]})
+        return pd.DataFrame(rows, columns=["FILE", "CMD", "VAR", "LABEL"])
 
-        if not rows:
-            return pd.DataFrame(columns=['CMD', 'VAR'])
-        return (
-            pd.DataFrame(rows)
-            .sort_values(['CMD', 'VAR'])
-            .reset_index(drop=True)
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def _request(self, cmd, r, v, ids, c):
+        rows = _parse_r(r)
+        cols = _parse_r(c)
+        overlap = set(rows) & set(cols)
+        if overlap:
+            raise ValueError(f"factor(s) cannot appear in both r= and c=: {sorted(overlap)}")
+        levels = {k: sorted(x) for k, x in list(rows.items()) + list(cols.items()) if x is not None}
+        # v / ids: a single string is space-separated, as this API has always
+        # documented; None selects all; an empty list selects none.
+        return dict(
+            command=_command_name(cmd),
+            rows=list(rows),
+            cols=list(cols),
+            levels=levels,
+            variables=normalize_ids(v, split=True),
+            ids=normalize_ids(ids, split=True),
         )
 
     def get(self, cmd, r=None, v=None, ids=None, c=None):
-        """Extract data from the database(s) and return a tidy DataFrame.
+        """Extract one logical table as a DataFrame.
 
         Parameters
         ----------
-        cmd : str
-            Command name.  Leading ``+`` or ``#`` is accepted and stripped,
-            so ``'+PSD'``, ``'#PSD'``, and ``'PSD'`` are all equivalent.
+        cmd : str or None
+            Command name; ``'+PSD'``, ``'#PSD'``, ``'[PSD]'`` and ``'PSD'`` are
+            equivalent. ``None`` selects baseline values without a command.
         r : str, list, or dict, optional
-            Row stratifiers — each unique combination becomes a separate row.
-            Accepted forms (all equivalent):
-
-            - space-separated string: ``'B CH'`` or ``'B/ALPHA,SIGMA CH'``
-            - list: ``['B', 'CH']``
-            - dict: ``{'B': ['ALPHA','SIGMA'], 'CH': None}``
-
-            A ``/``-suffix restricts to specific levels: ``'B/ALPHA,SIGMA'``.
-            Use ``'E'`` to include epoch numbers (joined from timepoints table).
+            Row stratifiers; each level combination becomes a row:
+            ``'B CH'``, ``['B', 'CH']``, ``'B/ALPHA,SIGMA CH'`` or
+            ``{'B': ['ALPHA', 'SIGMA'], 'CH': None}``. Include ``'E'`` for
+            epochs or ``'T'`` for intervals (levels ``START_STOP``).
         c : str, list, or dict, optional
-            Column stratifiers — each level combination is pivoted into its
-            own set of column(s) named ``VAR.FAC_LEVEL``.  Accepts the same
-            forms as *r*.
+            Column stratifiers, pivoted into ``VAR.FAC_LEVEL`` columns.
         v : str or list of str, optional
-            Variable name(s) to include.  Space-separated string accepted.
-            ``None`` returns all variables.
+            Variables (space-separated string accepted). ``None``: all.
         ids : str or list of str, optional
-            Individual IDs to include.  Space-separated string accepted.
-            ``None`` returns all individuals.
+            Individual IDs (space-separated string accepted). ``None``: all.
 
         Returns
         -------
         pandas.DataFrame
-            Without *c*: columns are ``ID``, row-factor columns, variable
-            columns.  With *c*: variable columns are named ``VAR.FAC_LVL``
-            for each col-strata level.  Missing combinations yield ``NaN``.
+            ``ID``, row-factor columns, then variable columns (in *v* order,
+            otherwise sorted; pivoted labels sorted within each variable).
+            Rows are grouped by ID (sorted) in emission order.
         """
-        # ---- parse arguments ----
-        cmd_name = cmd.lstrip('+#') if cmd else None
-        cmd_factor = f'_{cmd_name}' if cmd_name else None
-
-        r_filter = _parse_r(r)
-        c_filter = _parse_r(c)
-
-        overlap = set(r_filter) & set(c_filter)
-        if overlap:
-            raise ValueError(
-                f"factor(s) cannot appear in both r= and c=: {sorted(overlap)}"
-            )
-
-        req_epoch = 'E' in r_filter or 'E' in c_filter
-        req_interval = 'T' in r_filter or 'T' in c_filter
-        req_timepoints = req_epoch or req_interval
-
-        # Factors that map to real DB strata factors (not E/T timepoint markers)
-        regular_r = {k: val for k, val in r_filter.items() if k not in ('E', 'T')}
-        regular_c = {k: val for k, val in c_filter.items() if k not in ('E', 'T')}
-        all_regular = {**regular_r, **regular_c}
-
-        required_fset = frozenset(
-            ([cmd_factor] if cmd_factor else []) +
-            list(regular_r.keys()) +
-            list(regular_c.keys())
+        req = self._request(cmd, r, v, ids, c)
+        columns, types, data, matched = _luna.result_query(self._files, **req)
+        if not matched:
+            if req["variables"] == [] or req["ids"] == []:
+                return pd.DataFrame(columns=columns)
+            warnings.warn(f"No matching strata found for cmd={cmd!r}, r={r!r}, c={c!r}", stacklevel=2)
+            return pd.DataFrame()
+        nrows = len(data[0]) if data else 0
+        if nrows == 0:
+            return pd.DataFrame(columns=columns)
+        frame = pd.DataFrame(
+            {i: column_series(col, None, t) for i, (col, t) in enumerate(zip(data, types))},
+            index=pd.RangeIndex(nrows),
         )
+        frame.columns = columns
+        return frame
 
-        # Normalise v and ids: accept space-separated strings
-        if isinstance(v, str):
-            v = v.split()
-        if isinstance(ids, str):
-            ids = ids.split()
+    def to_parquet(self, path, cmd, r=None, v=None, ids=None, c=None):
+        """Write the :meth:`get` selection to a typed Parquet file natively.
 
-        # Ordered factor column names for row index vs column labels
-        def _factor_names(spec):
-            if spec is None:
-                return []
-            if isinstance(spec, dict):
-                return list(spec.keys())
-            if isinstance(spec, str):
-                return [tok.split('/')[0] for tok in spec.split()]
-            return [tok.split('/')[0] for tok in spec]
+        Uses the same selection model as :meth:`get` (row/column factors,
+        level restrictions, variables, IDs, multiple and mixed-format inputs)
+        without building a DataFrame. Column types follow the extracted
+        values; values are written at full precision (no display rounding).
 
-        row_factor_names = _factor_names(r)
-        col_factor_names = _factor_names(c)
+        Notes
+        -----
+        The selection is materialized in native memory before writing (it
+        is merged and pivoted), but never imported into the project result
+        store or converted to pandas. For a single exact table from a large
+        typed DuckDB file, :meth:`export_table` streams directly with
+        declared column types. A Parquet file is an extracted table, not a
+        Luna database: it cannot be re-imported with ``import_db``.
+        Requires a build with DuckDB support.
+        """
+        out = output_path(path)
+        req = self._request(cmd, r, v, ids, c)
+        if req["variables"] == []:
+            raise ValueError("no variables selected for Parquet export")
+        _luna.result_export_parquet(self._files, out, **req)
+        return out
 
-        all_long = []
-        matched_any = False
+    export_parquet = to_parquet
 
-        for f, meta in self._meta.items():
+    def export_table(self, path, cmd, strata="BL", v=None, ids=None, sort=False):
+        """Write one stored command/strata table, exactly as stored, to Parquet.
 
-            # ---- find matching strata_ids ----
-            if required_fset:
-                matched_sids = meta.resolve_strata(required_fset, all_regular)
-            else:
-                matched_sids = None  # sentinel → strata_id IS NULL (baseline)
+        Unlike :meth:`to_parquet` there are no pivots, level filters or
+        merging: *strata* names the stored table's factors (``'CH_F'``,
+        ``['CH', 'F']`` in any order, ``'BL'`` for baseline, ``T`` for
+        intervals, which are written as ``T1``/``T2`` time-points). Output
+        columns are ``ID``, the sorted factors, then the sorted variables.
+        Unless *v* names them, variables with no values in the selected rows
+        are left out, as in :meth:`lunapi.project.proj.table` (if none has
+        values, all are kept, giving a typed empty file).
 
-            if matched_sids is not None and not matched_sids:
-                continue
+        Rows are written in stored order (as for ``proj.table()``); ``sort=True``
+        orders them by ``ID`` then the factors, which for a DuckDB input costs
+        time and memory for a sorted copy.
 
-            matched_any = True
+        For a typed DuckDB input the table is streamed by DuckDB with its
+        declared column types, with nothing materialized in memory, so this is
+        the fast path for very large (e.g. epoch-level) tables. SQLite inputs
+        are materialized natively and typed from the written values.
 
-            # ---- resolve filter IDs ----
-            vid_filter = None
-            if v is not None:
-                vid_filter = [meta.var_ids[vn] for vn in v if vn in meta.var_ids]
-                if not vid_filter:
-                    continue
+        Parameters
+        ----------
+        path : str or path-like
+          Parquet file to write; must differ from the input database.
+        cmd : str
+          Command, e.g. ``'PSD'`` (a leading ``+``/``#`` is ignored).
+        strata : str or list of str
+          Factors of the stored table.
+        v, ids : str or list of str, optional
+          Variables / individuals, as in :meth:`get` (a string may list
+          several, space-separated); ``None`` selects all. An empty ``ids``
+          list writes a typed empty table.
+        sort : bool, default False
+          Order rows by ``ID`` then the factors.
 
-            iid_filter = None
-            if ids is not None:
-                iid_filter = [meta.ind_ids[id_] for id_ in ids if id_ in meta.ind_ids]
-                if not iid_filter:
-                    continue
+        Returns
+        -------
+        str
+          The output path.
 
-            # ---- build SQL ----
-            conditions = []
-            params = []
-
-            if matched_sids is None:
-                conditions.append("d.strata_id IS NULL")
-            else:
-                conditions.append(
-                    f"d.strata_id IN ({_placeholders(len(matched_sids))})"
-                )
-                params.extend(matched_sids)
-
-            if req_timepoints:
-                conditions.append("d.timepoint_id IS NOT NULL")
-            else:
-                conditions.append("d.timepoint_id IS NULL")
-
-            if vid_filter:
-                conditions.append(
-                    f"d.variable_id IN ({_placeholders(len(vid_filter))})"
-                )
-                params.extend(vid_filter)
-
-            if iid_filter:
-                conditions.append(
-                    f"d.indiv_id IN ({_placeholders(len(iid_filter))})"
-                )
-                params.extend(iid_filter)
-
-            where = ' AND '.join(conditions)
-
-            if req_timepoints:
-                sql = f"""
-                    SELECT d.indiv_id, d.variable_id, d.strata_id,
-                           tp.epoch, tp.start, tp.stop, d.value
-                    FROM datapoints d
-                    LEFT JOIN timepoints tp ON d.timepoint_id = tp.timepoint_id
-                    WHERE {where}
-                """
-            else:
-                sql = f"""
-                    SELECT d.indiv_id, d.variable_id, d.strata_id, d.value
-                    FROM datapoints d
-                    WHERE {where}
-                """
-
-            con = sqlite3.connect(f'file:{f}?mode=ro', uri=True)
-            try:
-                cur = con.cursor()
-                cur.execute(sql, params)
-                raw_rows = cur.fetchall()
-            finally:
-                con.close()
-
-            if not raw_rows:
-                continue
-
-            # ---- convert to long-format dicts ----
-            for raw in raw_rows:
-                if req_timepoints:
-                    indiv_id, var_id, strata_id, tp_epoch, tp_start, tp_stop, value = raw
-                else:
-                    indiv_id, var_id, strata_id, value = raw
-                    tp_epoch = tp_start = tp_stop = None
-
-                fac_lvl = (
-                    meta.strata_map.get(strata_id, {}) if strata_id is not None else {}
-                )
-
-                row = {
-                    'ID': meta.individuals.get(indiv_id, str(indiv_id)),
-                    '_VAR': meta.variables.get(var_id, str(var_id)),
-                    '_VAL': value,
-                }
-
-                # Row-factor columns
-                for fn in row_factor_names:
-                    if fn == 'E':
-                        row['E'] = tp_epoch
-                    elif fn == 'T':
-                        row['T'] = f"{tp_start}_{tp_stop}"
-                    else:
-                        row[fn] = fac_lvl.get(fn)
-
-                # Column-factor label (for c= pivot)
-                if col_factor_names:
-                    parts = []
-                    for fn in col_factor_names:
-                        if fn == 'E':
-                            parts.append(f"E_{tp_epoch}")
-                        elif fn == 'T':
-                            parts.append(f"T_{tp_start}_{tp_stop}")
-                        else:
-                            parts.append(f"{fn}_{fac_lvl.get(fn, 'NA')}")
-                    row['_CLAB'] = '.'.join(parts)
-
-                all_long.append(row)
-
-        if not matched_any:
-            warnings.warn(
-                f"No matching strata found for cmd={cmd!r}, r={r!r}",
-                stacklevel=2,
+        Raises
+        ------
+        ValueError
+          If this reader has more than one input (export each file's reader
+          separately, or use :meth:`to_parquet` to merge), or no stored
+          table matches.
+        """
+        if len(self._files) != 1:
+            raise ValueError(
+                f"export_table() needs a single input database, not {len(self._files)}; "
+                "use destrat(f).export_table(...) per file, or to_parquet() to merge"
             )
-            return pd.DataFrame()
-
-        if not all_long:
-            return pd.DataFrame()
-
-        # ---- pivot to wide format ----
-        long_df = pd.DataFrame(all_long)
-        index_cols = ['ID'] + [fn for fn in row_factor_names if fn in long_df.columns]
-
-        if col_factor_names:
-            # c= mode: column names are VAR.CLAB
-            long_df['_COL'] = long_df['_VAR'] + '.' + long_df['_CLAB']
-            wide_df = long_df.pivot_table(
-                index=index_cols,
-                columns='_COL',
-                values='_VAL',
-                aggfunc='first',
-            )
-            wide_df.columns.name = None
-            wide_df = wide_df.reset_index()
-            # order columns: if v given, group by v order then c-label sort
-            existing_index = set(index_cols)
-            if v is not None:
-                var_cols = sorted(
-                    (col for col in wide_df.columns if col not in existing_index),
-                    key=lambda col: (
-                        v.index(col.split('.')[0]) if col.split('.')[0] in v else len(v),
-                        col,
-                    ),
-                )
-            else:
-                var_cols = sorted(c for c in wide_df.columns if c not in existing_index)
-        else:
-            # r= only mode: column names are VAR
-            wide_df = long_df.pivot_table(
-                index=index_cols,
-                columns='_VAR',
-                values='_VAL',
-                aggfunc='first',
-            )
-            wide_df.columns.name = None
-            wide_df = wide_df.reset_index()
-            existing_index = set(index_cols)
-            if v is not None:
-                var_cols = [vn for vn in v if vn in wide_df.columns]
-            else:
-                var_cols = sorted(col for col in wide_df.columns if col not in existing_index)
-
-        final_cols = [col for col in index_cols if col in wide_df.columns] + var_cols
-        result = wide_df[final_cols].reset_index(drop=True)
-        for col in result.columns:
-            if col != 'ID':
-                result[col] = _maybe_numeric(result[col])
-        return result
+        from .resultdb import export_table
+        return export_table(self._files[0], path, _command_name(cmd), strata,
+                            normalize_ids(v, split=True), normalize_ids(ids, split=True), sort)
 
     # ------------------------------------------------------------------
     # Repr
@@ -658,11 +428,6 @@ class destrat:
 
     def __len__(self):
         return len(self._files)
-
-    @property
-    def files(self):
-        """List of resolved .db file paths."""
-        return list(self._files)
 
 
 __all__ = ['destrat']

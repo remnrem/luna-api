@@ -18,7 +18,7 @@ Large-scale sleep research increasingly requires processing thousands of PSG rec
 - **Project-level workflows** — load a sample list and execute commands across an entire cohort in a few lines
 - **Per-recording access** — attach EDF and annotation files, extract raw signals and annotation events, insert or modify signals in memory
 - **Structured output** — results returned as `pandas` DataFrames keyed by command and stratum
-- **SQLite result stores** — write output to `.db` files that can be queried as virtual TSV-like tables
+- **Result databases** — persist output as typed DuckDB (default in 1.9) or SQLite databases, query them with `destrat`, export to Parquet (see [docs/RESULTS.md](docs/RESULTS.md))
 - **Sleep staging** — SOAP and POPS automated staging models accessible directly from Python
 - **Visualization helpers** — hypnogram, PSD, spectrogram, and topographic map plotting for notebooks
 - **NSRR Moonbeam** — download and attach recordings directly from the National Sleep Research Resource
@@ -85,20 +85,49 @@ print(df.groupby("CH")["PSD"].mean())
 
 ### Python destrat command
 
-The package also installs `destrat.py`, a Python/SQLite reader for Luna
-output databases.  It accepts the common native `destrat` query options,
-including row and column stratifiers and level restrictions:
+The package also installs `destrat.py`, a reader for Luna result databases
+in either format (SQLite or typed DuckDB, detected from the file). It accepts
+the common native `destrat` query options, including row and column
+stratifiers and level restrictions:
 
 ```bash
 destrat.py out.db
 destrat.py out.db +PSD -r CH F -v PSD
 destrat.py out.db +PSD -r F/11,15 CH -c B -v PSD
+destrat.py out.db +PSD -r CH -c B -v PSD --parquet psd.parquet
 ```
 
-Multiple databases and glob patterns are accepted.  Extracted tables are
-written as tab-delimited output to standard output, so they can be redirected
-or piped to another program.  The same reader is available from Python as
-`lp.destrat(...)`.
+Multiple databases (mixed formats) and glob patterns are accepted.  Extracted
+tables are written as tab-delimited output to standard output, or to Parquet
+with `--parquet`.  The same reader is available from Python as
+`lp.destrat(...)`, with `.get()` returning typed DataFrames and
+`.to_parquet()` writing Parquet natively.
+
+### Result databases (lunapi 1.9)
+
+Persisted output from the Python API is now a typed DuckDB database by
+default; SQLite stays fully supported with `format="sqlite"`, and existing
+SQLite files are read as before. `luna.py -o` still writes SQLite (`-d`
+writes DuckDB). In-memory `proc()` never creates files.
+
+```python
+with p.output("results.db"):          # or p.output("results.db", format="sqlite")
+    for i in range(1, p.nobs() + 1):
+        p.inst(i).edf.eval_file("PSD sig=EEG spectrum")
+res = p.proc_parallel("PSD sig=EEG", workers=4, out_db="results")   # results-N.db (DuckDB)
+lp.destrat(res.out_paths).get("PSD", r="CH F", v="PSD")
+lp.capabilities()                         # what this build supports
+
+p.import_db("results.db")             # lazy: reads the catalog only
+p.table("PSD", "CH_F")                    # reads this one table
+```
+
+`import_db` no longer loads the whole file: each `table()` reads one table,
+and one above `lunapi.resultdb.LOAD_LIMIT` values raises `ResultSizeError`
+(with alternatives) unless `force=True`.
+
+See [docs/RESULTS.md](docs/RESULTS.md) for format rules, type handling,
+failure behaviour, Parquet export and the 1.9 changes.
 
 ### Automated sleep staging
 
@@ -126,6 +155,23 @@ pip install .
 To enable ORT, use `LUNAPI_ORT=1` for both the native build and `pip install`.
 Use `NATIVE_DEPS_MODE=all` to build ORT if it is not already cached.
 
+## Native builds: luna-base pin and DuckDB
+
+`build-macos.sh` and `build-linux.sh` build libluna from a pinned luna-base
+commit and with DuckDB result support:
+
+* `LUNA_BASE_REF` — branch, tag or commit (default `luna-1.9-dev`), resolved
+  once to a commit; recorded in `depends/libluna-revision` and reported by
+  `lp.capabilities()["luna_base_revision"]`. A cached libluna is reused only
+  for the same commit and DuckDB setting.
+* The static DuckDB SDK is built once with luna-base's
+  `scripts/ci/build_duckdb.py` (CMake required) and staged in
+  `depends/duckdb`; Windows uses an MSVC `/MD` SDK
+  (`build_duckdb.py --toolchain msvc`).
+* `LUNAPI_DUCKDB=0` gives an SQLite-only developer build, for both the native
+  build and `pip install`; writes then need `format="sqlite"`.
+* For a local SDK, `LUNAPI_DUCKDB_DIR=/path/to/duckdb-sdk pip install .`.
+
 ## Testing
 
 ```bash
@@ -133,7 +179,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-This runs 59 tests covering the core workflow (load instance, run commands, retrieve tables, extract signals, annotation handling, sample-list workflow), visualization helpers, GPA utilities, and package smoke tests. No real EDF files are required — a synthetic in-memory recording is generated by the test fixtures.
+The suite covers the core workflow (load instance, run commands, retrieve tables, extract signals, annotation handling, sample-list workflow), result databases in both formats (typed round trips, destrat queries, Parquet, failure handling, parallel output, CLI options), visualization helpers, GPA utilities, and package smoke tests. No real EDF files are required — a synthetic recording is generated by the test fixtures. Install `.[test]` for the optional `pyarrow` Parquet readback and Python `duckdb` coexistence tests.
 
 ---
 

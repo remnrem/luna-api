@@ -1,0 +1,15 @@
+# native dependency builds (build-*.sh, scripts/native-duckdb.sh, wheels.yml)
+/depends/
+/depends-cache/
+/.luna-base-check/
+
+# Python / packaging
+__pycache__/
+*.py[cod]
+/build/
+/dist/
+/wheelhouse/
+*.egg-info/
+
+# local data
+*.parquet

@@ -62,6 +62,7 @@ class ProcResult:
     workers: int = 1
     _out_paths: list = field(default_factory=list, repr=False)
     _data: dict = field(default=None, repr=False)
+    out_format: str = None
 
     def __init__(
         self,
@@ -73,6 +74,7 @@ class ProcResult:
         _out_paths=None,
         _data=None,
         tables=None,
+        out_format=None,
     ):
         if tables is not None and _data is not None:
             raise TypeError("pass either tables or _data, not both")
@@ -83,6 +85,29 @@ class ProcResult:
         self.workers = workers
         self._out_paths = [] if _out_paths is None else _out_paths
         self._data = dict(tables) if tables is not None else _data
+        # Requested output: 'duckdb' / 'sqlite' for out_db, 'text' for
+        # out_text, None for in-memory results. Readers still detect the
+        # actual format of each file from its header.
+        self.out_format = out_format
+
+    @property
+    def out_paths(self):
+        """Files (or the text folder) written in file-output mode."""
+        return list(self._out_paths)
+
+    def reader(self):
+        """Return a :class:`lunapi.destrat` reader over the result databases.
+
+        Queries run against the files; nothing is loaded into the project's
+        result store. Only available for ``out_db`` results.
+        """
+        if self.out_format not in ("duckdb", "sqlite"):
+            raise FileOutputModeError("reader() requires out_db result databases")
+        from .destrat import destrat
+        paths = [p for p in self._out_paths if os.path.isfile(p)]
+        if not paths:
+            raise FileNotFoundError("no result databases were written")
+        return destrat(paths)
 
     @property
     def ok(self) -> bool:
@@ -97,7 +122,8 @@ class ProcResult:
         paths = ", ".join(str(p) for p in self._out_paths) if self._out_paths else "(unknown)"
         raise FileOutputModeError(
             f"Results were written to file(s) ({paths}), not held in memory. "
-            "Load with lp.import_db() or read text tables directly."
+            "Query them with result.reader() / lp.destrat(), load them with "
+            "proj.import_db(), or read text tables directly."
         )
 
     def _owner_keys(self):
@@ -232,6 +258,7 @@ class ProcResult:
             workers=self.workers,
             _out_paths=list(self._out_paths),
             _data={k: df.copy() for k, df in self.items()},
+            out_format=self.out_format,
         )
 
     def table_index(self):
@@ -701,6 +728,7 @@ def _run_record_file(proj, record):
     cmd = record["cmd"]
     params = record["params"]
     id_str = str(sample_row[0] or "").strip()
+    output_closed = False
     try:
         proj.clear_vars()
         proj.reinit()
@@ -711,7 +739,13 @@ def _run_record_file(proj, record):
         except NameError:
             from lunapi.instance import inst as _inst
             p = _inst(proj.eng.inst(id_str))
-        p.edf.eval_file(cmd)
+        try:
+            p.edf.eval_file(cmd)
+        except Exception:
+            # The native writer rolled back this subject and CLOSED the
+            # file output; earlier subjects remain committed.
+            output_closed = True
+            raise
         return {
             "ordinal": ordinal,
             "label": label,
@@ -734,7 +768,30 @@ def _run_record_file(proj, record):
             "results": {},
             "error": f"{type(exc).__name__}: {exc}",
             "traceback": traceback.format_exc(),
+            "output_closed": output_closed,
         }
+
+
+def _db_slice_path(prefix, slice_idx):
+    """Per-slice database path: one writer process per file, never shared.
+
+    Always ``.db``: the format (DuckDB by default) is read from the header."""
+    return f"{prefix}-{slice_idx}.db"
+
+
+def _skipped_result(record, slice_idx, reason):
+    sample_row = record["sample_row"]
+    return {
+        "ordinal": record["ordinal"],
+        "label": record["label"],
+        "id": str(sample_row[0] or "").strip(),
+        "slice_index": slice_idx,
+        "stdout": "",
+        "tbls": None,
+        "results": {},
+        "error": f"RuntimeError: {reason}",
+        "traceback": None,
+    }
 
 
 def _slice_worker_file(task):
@@ -747,11 +804,12 @@ def _slice_worker_file(task):
     records = task["records"]
     out_db = task.get("out_db")
     out_text = task.get("out_text")
+    db_format = task.get("db_format")
     slice_idx = task["slice_index"]
 
     if out_db:
-        out_path = f"{out_db}-{slice_idx}.db"
-        proj.eng.output_attach(out_path)
+        out_path = _db_slice_path(out_db, slice_idx)
+        proj.eng.output_attach(out_path, db_format)
     else:
         out_path = out_text  # all workers share same folder; rows are keyed by ID
         proj.eng.output_plaintext(out_path)
@@ -760,10 +818,27 @@ def _slice_worker_file(task):
         proj.clear()
         proj.eng.set_sample_list(rows)
         results = []
+        stopped = None
         for record in records:
             record = dict(record)
             record["slice_index"] = slice_idx
+            if stopped is not None:
+                results.append(_skipped_result(record, slice_idx, stopped))
+                continue
             result = _run_record_file(proj, record)
+            if result.pop("output_closed", False):
+                if out_db:
+                    # Re-attaching would REPLACE this slice's database and
+                    # lose its committed subjects, so stop the slice instead
+                    # of evaluating further records into a closed writer.
+                    stopped = (
+                        f"not run: output {out_path} was closed after record "
+                        f"{record['label']!r} failed (earlier records are kept)"
+                    )
+                else:
+                    # Plain-text output is per-individual files in a folder;
+                    # re-attaching the folder does not discard earlier output.
+                    proj.eng.output_plaintext(out_path)
             results.append(result)
         return {
             "slice_index": slice_idx,
@@ -825,11 +900,25 @@ def run_parallel_project(
     n2=None,
     ids=None,
     skip=None,
+    db_format=None,
 ) -> ParallelProcResult:
     import multiprocessing
 
     if out_db and out_text:
         raise ValueError("out_db and out_text are mutually exclusive")
+    if db_format is not None and not out_db:
+        raise ValueError("db_format applies only to out_db output")
+    if out_db:
+        from .resultdb import normalize_path, resolve_format
+        # validate in the parent, before any worker touches a file
+        db_format = resolve_format(db_format)
+        out_db = normalize_path(out_db)
+        parent = os.path.dirname(out_db)
+        if parent and not os.path.isdir(parent):
+            raise FileNotFoundError(f"output folder does not exist: {parent}")
+    if out_text:
+        from .resultdb import normalize_path
+        out_text = normalize_path(out_text)
     file_mode = bool(out_db or out_text)
     if in_memory is None:
         in_memory = not file_mode
@@ -932,6 +1021,7 @@ def run_parallel_project(
             if file_mode:
                 submitted_slice["out_db"] = out_db
                 submitted_slice["out_text"] = out_text
+                submitted_slice["db_format"] = db_format
             fut = executor.submit(worker_fn, submitted_slice)
             pending[fut] = task_slice
             emit({
@@ -975,7 +1065,8 @@ def run_parallel_project(
             handle_record_result(_synthetic_missing_result(record))
 
     if file_mode:
-        result = _collate_file_results(completed, workers, collected_out_paths)
+        result = _collate_file_results(completed, workers, collected_out_paths,
+                                       db_format if out_db else "text")
     else:
         result = _collate_results(completed, workers, project)
     close_progress()
@@ -1077,15 +1168,18 @@ def _collate_results(completed, workers, project) -> ProcResult:
         if not parts:
             continue
         df = pd.concat(parts, ignore_index=True)
-        for col in df.columns:
-            if "ID" not in col.split("_"):
-                try:
-                    df[col] = pd.to_numeric(df[col])
-                except (ValueError, TypeError):
-                    pass
+        # Concatenating per-record frames whose column was entirely missing in
+        # some records yields object columns; re-infer them from the values
+        # (never via float, so large integers stay exact). Text is not parsed.
+        from .resultdb import column_series, frame_to_native
+        for j, col in enumerate(df.columns):
+            if df.dtypes.iloc[j] == object:
+                df[col] = column_series(
+                    [None if v is pd.NA else v for v in df.iloc[:, j].tolist()]
+                ).set_axis(df.index)
         cmd, strata = key.split(": ", 1)
-        project.eng.inject_table(cmd, strata, df.columns.tolist(),
-                               [df[col].tolist() for col in df.columns])
+        cols, data = frame_to_native(df)
+        project.eng.inject_table(cmd, strata, cols, data)
     return ProcResult(
         _owner=project,
         errors=_errors_frame(completed),
@@ -1095,17 +1189,24 @@ def _collate_results(completed, workers, project) -> ProcResult:
     )
 
 
-def _collate_file_results(completed, workers, out_paths) -> ProcResult:
+def _collate_file_results(completed, workers, out_paths, out_format=None) -> ProcResult:
     """Collate results for file-output mode — no table injection into project cache."""
     completed = sorted(completed, key=lambda item: item.get("ordinal", 0))
     return ProcResult(
         _owner=None,
-        _out_paths=list(dict.fromkeys(out_paths)),  # deduplicate (text mode shares one folder)
+        out_format=out_format,
+        _out_paths=sorted(dict.fromkeys(out_paths), key=_slice_sort_key),  # dedupe (text mode shares a folder)
         errors=_errors_frame(completed),
         stdout=_stdout_frame(completed),
         records=_records_frame(completed),
         workers=workers,
     )
+
+
+def _slice_sort_key(path):
+    import re
+    m = re.search(r"-(\d+)\.(?:duckdb|db)$", str(path))
+    return (0, int(m.group(1))) if m else (1, str(path))
 
 
 # ── Text-output reader helpers ──────────────────────────────────────────────

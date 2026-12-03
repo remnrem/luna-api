@@ -21,16 +21,283 @@
 //    --------------------------------------------------------------------
 
 #include <pybind11/eigen.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include "luna.h"
+#include "lunapi/result_query.h"
+#include "duckdb/malloc_arena.h"
+
+#include <climits>
+#include <cmath>
+#include <set>
+
+#ifndef LUNAPI_LUNA_BASE_REVISION
+#define LUNAPI_LUNA_BASE_REVISION ""
+#endif
 
 namespace py = pybind11;
 
 using namespace pybind11::literals;
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Python -> native result values. One validated conversion is shared by
+// inject_table() and write_db(), so booleans, signed 64-bit integers and
+// missing values are handled identically on every path.
+//
+//   None, float NaN, pandas.NA/NaT, NumPy NaN/NaT     -> missing (monostate)
+//   bool / numpy.bool_   (tested before int)          -> bool
+//   int / NumPy integer  (exact, signed 64-bit range) -> int, or int64 if large
+//   float / NumPy float                               -> double
+//   str                                               -> string, verbatim
+//
+// Integers are never routed through double; out-of-range values raise
+// OverflowError rather than wrapping. Other objects (dates, Decimal, bytes,
+// ...) raise TypeError instead of being stringified.
+
+bool missing_sentinel(const py::handle &v)
+{
+  const std::string type = py::str(py::type::handle_of(v).attr("__name__"));
+  return type == "NAType" || type == "NaTType";
+}
+
+rtable_elem_t to_rtable_elem(py::handle v, const std::string &column)
+{
+  if (v.is_none()) return std::monostate{};
+  if (py::isinstance<py::bool_>(v)) return v.cast<bool>();
+  if (py::isinstance<py::int_>(v)) {
+    int overflow = 0;
+    const long long x = PyLong_AsLongLongAndOverflow(v.ptr(), &overflow);
+    if (overflow != 0)
+      throw py::value_error("integer in column '" + column + "' is outside the signed 64-bit range");
+    if (x == -1 && PyErr_Occurred()) throw py::error_already_set();
+    if (x >= INT_MIN && x <= INT_MAX) return int(x);
+    return int64_t(x);
+  }
+  if (py::isinstance<py::float_>(v)) {
+    const double d = v.cast<double>();
+    if (std::isnan(d)) return std::monostate{};
+    return d;
+  }
+  if (py::isinstance<py::str>(v)) return v.cast<std::string>();
+  if (missing_sentinel(v)) return std::monostate{};
+  // NumPy scalars: unwrap to the equivalent Python scalar (bool_ -> bool,
+  // int64 -> int, float64 -> float, str_ -> str). datetime64 is rejected below.
+  if (py::hasattr(v, "dtype") && py::hasattr(v, "item")) {
+    const std::string kind = py::str(v.attr("dtype").attr("kind"));
+    if (kind == "M" || kind == "m") {
+      const bool nat = py::module_::import("numpy").attr("isnat")(v).cast<bool>();
+      if (nat) return std::monostate{};
+    } else if (kind == "b" || kind == "i" || kind == "u" || kind == "f" || kind == "U") {
+      if (kind == "u") {
+        py::object item = v.attr("item")();
+        int overflow = 0;
+        PyLong_AsLongLongAndOverflow(item.ptr(), &overflow);
+        if (overflow != 0)
+          throw py::value_error("integer in column '" + column + "' is outside the signed 64-bit range");
+        return to_rtable_elem(item, column);
+      }
+      return to_rtable_elem(v.attr("item")(), column);
+    }
+  }
+  throw py::type_error("unsupported value of type " +
+                       std::string(py::str(py::type::handle_of(v).attr("__name__"))) +
+                       " in result column '" + column +
+                       "'; use None, bool, int, float or str (convert dates/times to text explicitly)");
+}
+
+bool is_text_like(const py::handle &h)
+{
+  return py::isinstance<py::str>(h) || py::isinstance<py::bytes>(h);
+}
+
+// Column-major table from names plus one sequence per column. Shapes are
+// validated before any value is accessed.
+rtable_data_t to_rtable_data(const std::vector<std::string> &cols, const py::handle &data_cols,
+                             const std::string &what)
+{
+  std::set<std::string> names;
+  for (const auto &c : cols) {
+    if (c.empty()) throw py::value_error(what + ": empty column name");
+    if (!names.insert(c).second) throw py::value_error(what + ": duplicate column name '" + c + "'");
+  }
+  if (is_text_like(data_cols) || !py::isinstance<py::sequence>(data_cols))
+    throw py::type_error(what + ": data must be a sequence of columns");
+  const py::sequence columns = py::reinterpret_borrow<py::sequence>(data_cols);
+  if (columns.size() != cols.size())
+    throw py::value_error(what + ": " + std::to_string(cols.size()) + " column names but " +
+                          std::to_string(columns.size()) + " data columns");
+  rtable_data_t data;
+  data.reserve(cols.size());
+  size_t nrows = 0;
+  for (size_t j = 0; j < cols.size(); ++j) {
+    py::object col = columns[j];
+    if (is_text_like(col) || !py::isinstance<py::sequence>(col)) {
+      // accept other iterables (e.g. NumPy arrays) by materializing a list
+      if (is_text_like(col) || !py::hasattr(col, "__iter__"))
+        throw py::type_error(what + ": column '" + cols[j] + "' must be a sequence of values");
+      col = py::list(col);
+    }
+    const py::sequence values = py::reinterpret_borrow<py::sequence>(col);
+    if (j == 0) nrows = values.size();
+    else if (values.size() != nrows)
+      throw py::value_error(what + ": column '" + cols[j] + "' has " + std::to_string(values.size()) +
+                            " values; expected " + std::to_string(nrows));
+    std::vector<rtable_elem_t> out;
+    out.reserve(nrows);
+    for (size_t i = 0; i < nrows; ++i) out.push_back(to_rtable_elem(values[i], cols[j]));
+    data.push_back(std::move(out));
+  }
+  return data;
+}
+
+rtable_t to_rtable(const std::vector<std::string> &cols, const py::handle &data_cols, const std::string &what)
+{
+  rtable_t t;
+  t.cols = cols;
+  t.data = to_rtable_data(cols, data_cols, what);
+  t.nrows = t.data.empty() ? 0 : int(t.data[0].size());
+  return t;
+}
+
+rtables_return_t to_rtables(const py::dict &input)
+{
+  rtables_return_t tables;
+  for (auto item : input) {
+    const std::string cmd = py::str(item.first);
+    if (!py::isinstance<py::dict>(item.second))
+      throw py::type_error("write_db: tables['" + cmd + "'] must be a dict of strata -> (columns, data)");
+    for (auto table_item : item.second.cast<py::dict>()) {
+      const std::string strata = py::str(table_item.first);
+      const std::string what = "write_db table " + cmd + "/" + strata;
+      py::handle spec = table_item.second;
+      if (!py::isinstance<py::sequence>(spec) || is_text_like(spec) || py::len(spec) != 2)
+        throw py::type_error(what + ": expected a (columns, data) pair");
+      const py::sequence pair = py::reinterpret_borrow<py::sequence>(spec);
+      const auto cols = pair[0].cast<std::vector<std::string>>();
+      tables[cmd][strata] = std::make_tuple(cols, to_rtable_data(cols, pair[1], what));
+    }
+  }
+  return tables;
+}
+
+std::set<std::string> string_set(const py::handle &h, const char *what)
+{
+  std::set<std::string> out;
+  if (h.is_none()) return out;
+  if (py::isinstance<py::str>(h)) { out.insert(h.cast<std::string>()); return out; }
+  for (auto x : h) {
+    if (!py::isinstance<py::str>(x)) throw py::type_error(std::string(what) + " must contain strings");
+    out.insert(x.cast<std::string>());
+  }
+  return out;
+}
+
+std::vector<std::string> string_list(const py::handle &h, const char *what)
+{
+  std::vector<std::string> out;
+  if (h.is_none()) return out;
+  if (py::isinstance<py::str>(h)) { out.push_back(h.cast<std::string>()); return out; }
+  for (auto x : h) {
+    if (!py::isinstance<py::str>(x)) throw py::type_error(std::string(what) + " must contain strings");
+    out.push_back(x.cast<std::string>());
+  }
+  return out;
+}
+
+// Structured query from keyword arguments. None means "all" for variables and
+// ids; an explicitly empty list selects nothing.
+luna_results::query_t make_query(const py::handle &paths, const std::string &command,
+                                 const py::handle &rows, const py::handle &cols,
+                                 const py::handle &levels, const py::handle &variables,
+                                 const py::handle &ids)
+{
+  luna_results::query_t q;
+  q.paths = string_list(paths, "paths");
+  q.command = command;
+  q.row_factors = string_list(rows, "row factors");
+  q.col_factors = string_list(cols, "column factors");
+  if (!levels.is_none())
+    for (auto item : levels.cast<py::dict>())
+      q.levels[py::str(item.first)] = string_set(item.second, "factor levels");
+  q.all_variables = variables.is_none();
+  q.variables = string_list(variables, "variables");
+  q.all_ids = ids.is_none();
+  q.ids = string_set(ids, "ids");
+  return q;
+}
+
+py::dict file_info_dict(const luna_results::file_info_t &f)
+{
+  py::list tables, variables;
+  for (const auto &t : f.tables)
+    tables.append(py::dict("command"_a = t.command, "factors"_a = t.factors, "variables"_a = t.variables,
+                           "levels"_a = t.levels, "timepoints"_a = t.timepoints));
+  for (const auto &v : f.variables)
+    variables.append(py::dict("command"_a = v.command, "variable"_a = v.variable, "label"_a = v.label));
+  return py::dict("path"_a = f.path, "format"_a = f.format, "ids"_a = f.ids, "commands"_a = f.commands,
+                  "tables"_a = tables, "variables"_a = variables);
+}
+
+// Typed columns -> [(name, kind, values, missing, levels)] without per-value
+// Python objects for numeric columns: vectors are moved into NumPy arrays.
+// kind: 'i' int64, 'f' float64, 'b' bool, 's' text (int32 codes into levels,
+// -1 = missing), 'o' mixed (a list of Python values). missing: a bool array
+// for 'i'/'b' when any value is missing, else None.
+template <class T>
+py::array vector_array(std::vector<T> &&v, const char *dtype = nullptr)
+{
+  auto *p = new std::vector<T>(std::move(v));
+  py::capsule owner(p, [](void *x) { delete static_cast<std::vector<T> *>(x); });
+  const py::dtype dt = dtype ? py::dtype(dtype) : py::dtype::of<T>();
+  return py::array(dt, {py::ssize_t(p->size())}, {py::ssize_t(sizeof(T))}, p->data(), owner);
+}
+
+py::object element_object(const rtable_elem_t &x)
+{
+  if (const auto p = std::get_if<std::string>(&x)) return py::str(*p);
+  if (const auto p = std::get_if<double>(&x)) return py::float_(*p);
+  if (const auto p = std::get_if<int>(&x)) return py::int_(*p);
+  if (const auto p = std::get_if<int64_t>(&x)) return py::int_(*p);
+  if (const auto p = std::get_if<bool>(&x)) return py::bool_(*p);
+  return py::none();
+}
+
+py::list columns_object(luna_results::columns_t &&t)
+{
+  py::list out;
+  for (auto &c : t.columns) {
+    py::object values, missing = py::none(), levels = py::none();
+    switch (c.kind) {
+    case luna_results::column_t::integer: values = vector_array(std::move(c.ints)); break;
+    case luna_results::column_t::real: values = vector_array(std::move(c.reals)); break;
+    case luna_results::column_t::boolean: values = vector_array(std::move(c.bools), "bool"); break;
+    case luna_results::column_t::text:
+      values = vector_array(std::move(c.codes));
+      levels = py::cast(c.levels);
+      break;
+    default: {
+      py::list l(c.cells.size());
+      for (size_t i = 0; i < c.cells.size(); ++i) l[i] = element_object(c.cells[i]);
+      values = l;
+    }
+    }
+    if (!c.missing.empty()) missing = vector_array(std::move(c.missing), "bool");
+    out.append(py::make_tuple(c.name, std::string(1, char(c.kind)), values, missing, levels));
+  }
+  return out;
+}
+
+} // namespace
+
 PYBIND11_MODULE(lunapi0, m) {
+
+  // On hosts with a ulimit -v cap, keep glibc malloc arenas few enough that
+  // DuckDB's threads fit (no-op otherwise, or if MALLOC_ARENA_MAX is set).
+  luna_limit_malloc_arenas();
 
   m.doc() = "LunaAPI: Python bindings for the Luna C/C++ library";
   // NOTE:
@@ -65,6 +332,104 @@ PYBIND11_MODULE(lunapi0, m) {
         "Description for a command/table");
   m.def("fetch_desc_var", &lunapi_t::fetch_desc_var,
         "Description for a command/table/variable");
+
+  //
+  // Result-database capabilities, format detection and the structured
+  // query/export bridge (independent of the computation engine's writer
+  // and result cache).
+  //
+
+  m.def("has_duckdb", &lunapi_t::has_duckdb,
+        "True if this build can write/read typed DuckDB result databases and Parquet");
+  m.def("duckdb_version", &lunapi_t::duckdb_version,
+        "Embedded DuckDB engine version, or an empty string if not compiled in");
+  m.attr("luna_base_revision") = std::string(LUNAPI_LUNA_BASE_REVISION);
+
+  m.def("result_format", &luna_results::detect_format, py::arg("path"),
+        "Detect a result database format from its header: 'sqlite', 'duckdb', 'absent' or 'unknown'");
+  m.def("result_can_read", &luna_results::can_read, py::arg("format"),
+        "True if this build can read result databases of the given format");
+
+  m.def(
+      "result_inspect",
+      [](const std::string &path, bool tables) {
+        luna_results::file_info_t info;
+        {
+          py::gil_scoped_release r;
+          info = luna_results::inspect(path, tables);
+        }
+        return file_info_dict(info);
+      },
+      py::arg("path"), py::arg("tables") = true,
+      "Logical metadata (ids, commands, command/factor tables and variables) for one result database");
+
+  m.def(
+      "result_query",
+      [](py::object paths, const std::string &command, py::object rows, py::object cols,
+         py::object levels, py::object variables, py::object ids) {
+        const auto q = make_query(paths, command, rows, cols, levels, variables, ids);
+        luna_results::table_t t;
+        {
+          py::gil_scoped_release r;
+          t = luna_results::query(q);
+        }
+        return py::make_tuple(t.columns, t.types, t.data, t.matched_files);
+      },
+      py::arg("paths"), py::arg("command") = "", py::arg("rows") = py::none(),
+      py::arg("cols") = py::none(), py::arg("levels") = py::none(),
+      py::arg("variables") = py::none(), py::arg("ids") = py::none(),
+      "Extract one logical wide table (ID, row factors, VAR[.F_L] columns) from one or more "
+      "SQLite/DuckDB result databases. Returns (columns, types, column-major data, matched_files). "
+      "variables/ids: None selects all, an empty list selects none.");
+
+  m.def(
+      "result_export_parquet",
+      [](py::object paths, const std::string &output, const std::string &command, py::object rows,
+         py::object cols, py::object levels, py::object variables, py::object ids) {
+        const auto q = make_query(paths, command, rows, cols, levels, variables, ids);
+        py::gil_scoped_release r;
+        luna_results::export_parquet(q, output);
+      },
+      py::arg("paths"), py::arg("output"), py::arg("command") = "", py::arg("rows") = py::none(),
+      py::arg("cols") = py::none(), py::arg("levels") = py::none(),
+      py::arg("variables") = py::none(), py::arg("ids") = py::none(),
+      "Write the result_query() table to a typed Parquet file (requires DuckDB support)");
+
+  m.def(
+      "result_tables",
+      [](const std::string &path, py::object ids) {
+        const bool all = ids.is_none();
+        const auto sel = string_set(ids, "ids");
+        luna_results::stored_catalog_t c;
+        {
+          py::gil_scoped_release r;
+          c = luna_results::stored_tables(path, all, sel);
+        }
+        py::list tables;
+        for (const auto &t : c.tables)
+          tables.append(py::make_tuple(t.command, t.strata, t.factors, t.variables, t.rows, t.values));
+        return py::dict("format"_a = c.format, "ids"_a = c.ids, "tables"_a = tables);
+      },
+      py::arg("path"), py::arg("ids") = py::none(),
+      "Stored tables, as import_db() would key them, with sizes: {format, ids, tables: "
+      "[(command, strata, factors, variables, rows, values)]}. ids: None = all, empty = nobody");
+
+  m.def(
+      "result_table",
+      [](const std::string &path, const std::string &command, const std::string &strata, py::object ids, bool sort) {
+        const bool all = ids.is_none();
+        const auto sel = string_set(ids, "ids");
+        luna_results::columns_t t;
+        {
+          py::gil_scoped_release r;
+          t = luna_results::read_table(path, command, strata, all, sel, sort);
+        }
+        return columns_object(std::move(t));
+      },
+      py::arg("path"), py::arg("command"), py::arg("strata"), py::arg("ids") = py::none(),
+      py::arg("sort") = false,
+      "One stored table as typed columns [(name, kind, values, missing, levels)]; rows as stored, "
+      "or with sort=True by ID then factors");
 
   py::class_<waveform_block_t>(m, "waveform_block")
       .def(py::init<>())
@@ -222,13 +587,21 @@ PYBIND11_MODULE(lunapi0, m) {
 
       .def("get_annot", &lunapi_t::get_annot)
 
+      // Raw native imports (SQLite or typed DuckDB, detected from the header).
+      // A nonexistent path returns [] and leaves the result cache unchanged;
+      // an empty ID set means all IDs. The Python wrappers reject missing
+      // paths and handle empty selections before calling these.
       .def("import_db",
-           py::overload_cast<const std::string &>(&lunapi_t::import_db))
+           py::overload_cast<const std::string &>(&lunapi_t::import_db),
+           py::arg("path"),
+           "Import a result database (format detected from its header) into the result cache")
 
       .def(
           "import_db_subset",
           py::overload_cast<const std::string &, const std::set<std::string> &>(
-              &lunapi_t::import_db))
+              &lunapi_t::import_db),
+          py::arg("path"), py::arg("ids"),
+          "Import selected IDs from a result database (an empty set imports all IDs)")
 
       .def("desc", &lunapi_t::desc,
            "Table of basic descripives for all individuals")
@@ -252,6 +625,14 @@ PYBIND11_MODULE(lunapi0, m) {
            "Return a result table (defined by a command/strata pair) from a "
            "prior eval()")
 
+      .def("table_columns",
+           [](const lunapi_t &self, const std::string &cmd, const std::string &strata) {
+             auto r = self.results(cmd, strata);
+             return columns_object(luna_results::to_columns(std::get<0>(r), std::move(std::get<1>(r))));
+           },
+           py::arg("cmd"), py::arg("strata"),
+           "A result-cache table as typed columns [(name, kind, values, missing, levels)]")
+
       .def("tables", py::overload_cast<>(&lunapi_t::results, py::const_),
            "Return a result table (defined by a command/strata pair) from a "
            "prior eval()")
@@ -261,34 +642,18 @@ PYBIND11_MODULE(lunapi0, m) {
               const std::string & cmd,
               const std::string & strata,
               const std::vector<std::string> & col_names,
-              py::list data_cols) {
-             rtable_t t;
-             t.cols = col_names;
-             int ncols = (int)col_names.size();
-             t.data.resize(ncols);
-             int nrows = ncols > 0 ? (int)py::len(data_cols[0]) : 0;
-             t.nrows = nrows;
-             for (int j = 0; j < ncols; j++) {
-               py::list col = data_cols[j].cast<py::list>();
-               t.data[j].resize(nrows);
-               for (int i = 0; i < nrows; i++) {
-                 py::object v = col[i];
-                 if (v.is_none())
-                   t.data[j][i] = std::monostate{};
-                 else if (py::isinstance<py::int_>(v))
-                   t.data[j][i] = v.cast<int>();
-                 else if (py::isinstance<py::float_>(v))
-                   t.data[j][i] = v.cast<double>();
-                 else
-                   t.data[j][i] = py::str(v).cast<std::string>();
-               }
-             }
-             self.inject_table(cmd, strata, t);
+              py::object data_cols) {
+             self.inject_table(cmd, strata,
+                               to_rtable(col_names, data_cols, "inject_table " + cmd + "/" + strata));
            },
+           py::arg("cmd"), py::arg("strata"), py::arg("columns"), py::arg("data"),
            "Inject a result table directly into the result store")
 
-      .def("output_attach",    &lunapi_t::output_attach,
-           "Attach a destrat SQLite output database (overwrites if exists)")
+      .def("output_attach",    &lunapi_t::output_attach_format,
+           py::arg("path"), py::arg("format") = "duckdb",
+           "Attach a result output database, replacing any existing file. "
+           "format is 'duckdb' (the 1.9 default) or 'sqlite'; it is validated "
+           "before the destination is touched. Append is not supported.")
 
       .def("output_plaintext", &lunapi_t::output_plaintext,
            "Set plain-text table output root folder")
@@ -299,35 +664,29 @@ PYBIND11_MODULE(lunapi0, m) {
       .def("write_db",
            [](lunapi_t & self, const std::string & path,
               const std::string & id, const std::string & file,
-              py::dict input) {
-             rtables_return_t tables;
-             for (auto item : input) {
-               std::string cmd = py::str(item.first);
-               py::dict command_tables = item.second.cast<py::dict>();
-               for (auto table_item : command_tables) {
-                 std::string strata = py::str(table_item.first);
-                 py::tuple spec = table_item.second.cast<py::tuple>();
-                 std::vector<std::string> cols =
-                   spec[0].cast<std::vector<std::string>>();
-                 py::list input_data = spec[1].cast<py::list>();
-                 rtable_data_t data;
-                 for (auto column_object : input_data) {
-                   py::list column = column_object.cast<py::list>();
-                   std::vector<rtable_elem_t> values;
-                   for (auto value_object : column) {
-                     py::object value = value_object.cast<py::object>();
-                     if (value.is_none()) values.emplace_back(std::monostate{});
-                     else if (py::isinstance<py::int_>(value)) values.emplace_back(value.cast<int>());
-                     else if (py::isinstance<py::float_>(value)) values.emplace_back(value.cast<double>());
-                     else values.emplace_back(py::str(value).cast<std::string>());
-                   }
-                   data.push_back(std::move(values));
-                 }
-                 tables[cmd][strata] = std::make_tuple(cols, data);
-               }
-             }
-             self.write_db(path, id, file, tables);
-           }, "Write supplied result tables using the native Luna DB writer")
+              py::dict input, const std::string & format) {
+             const rtables_return_t tables = to_rtables(input);
+             self.write_db_format(path, id, file, tables, format);
+           },
+           py::arg("path"), py::arg("id"), py::arg("file"), py::arg("tables"),
+           py::arg("format") = "duckdb",
+           "Write {cmd: {strata: (columns, data)}} result tables to a new database "
+           "(format 'duckdb' or 'sqlite'), replacing any existing file")
+
+      .def("export_parquet",
+           [](lunapi_t & self, const std::string & database, const std::string & output,
+              const std::string & command, const std::string & strata,
+              py::object variables, py::object ids, bool sort) {
+             const auto v = string_set(variables, "variables");
+             const auto i = string_set(ids, "ids");
+             py::gil_scoped_release r;
+             self.export_parquet(database, output, command, strata, v, i, sort);
+           },
+           py::arg("database"), py::arg("output"), py::arg("command"), py::arg("strata"),
+           py::arg("variables") = py::none(), py::arg("ids") = py::none(),
+           py::arg("sort") = false,
+           "Export one exact command/factor table to Parquet (empty variables/ids mean all; "
+           "rows in stored order unless sort)")
 
       .def("run_gpa",
            &lunapi_t::run_gpa,
@@ -547,6 +906,14 @@ PYBIND11_MODULE(lunapi0, m) {
            "Return a result table (defined by a command/strata pair) from a "
            "prior eval()")
 
+      .def("table_columns",
+           [](const lunapi_inst_t &self, const std::string &cmd, const std::string &strata) {
+             auto r = self.results(cmd, strata);
+             return columns_object(luna_results::to_columns(std::get<0>(r), std::move(std::get<1>(r))));
+           },
+           py::arg("cmd"), py::arg("strata"),
+           "A result table as typed columns [(name, kind, values, missing, levels)]")
+
       .def("tables", py::overload_cast<>(&lunapi_inst_t::results, py::const_),
            "Return a result table (defined by a command/strata pair) from a "
            "prior eval()")
@@ -556,30 +923,11 @@ PYBIND11_MODULE(lunapi0, m) {
               const std::string & cmd,
               const std::string & strata,
               const std::vector<std::string> & col_names,
-              py::list data_cols) {
-             rtable_t t;
-             t.cols = col_names;
-             int ncols = (int)col_names.size();
-             t.data.resize(ncols);
-             int nrows = ncols > 0 ? (int)py::len(data_cols[0]) : 0;
-             t.nrows = nrows;
-             for (int j = 0; j < ncols; j++) {
-               py::list col = data_cols[j].cast<py::list>();
-               t.data[j].resize(nrows);
-               for (int i = 0; i < nrows; i++) {
-                 py::object v = col[i];
-                 if (v.is_none())
-                   t.data[j][i] = std::monostate{};
-                 else if (py::isinstance<py::int_>(v))
-                   t.data[j][i] = v.cast<int>();
-                 else if (py::isinstance<py::float_>(v))
-                   t.data[j][i] = v.cast<double>();
-                 else
-                   t.data[j][i] = py::str(v).cast<std::string>();
-               }
-             }
-             self.rtables.tables[cmd][strata] = t;
+              py::object data_cols) {
+             self.rtables.tables[cmd][strata] =
+                 to_rtable(col_names, data_cols, "inject_table " + cmd + "/" + strata);
            },
+           py::arg("cmd"), py::arg("strata"), py::arg("columns"), py::arg("data"),
            "Inject a result table directly into the result store")
 
       .def(
@@ -590,7 +938,9 @@ PYBIND11_MODULE(lunapi0, m) {
           },
           "Evaluate Luna commands writing directly to the configured file output "
           "(no in-memory capture); caller must have called output_attach() or "
-          "output_plaintext() on the project engine first")
+          "output_plaintext() on the project engine first. On failure the current "
+          "subject is rolled back and file output is CLOSED (earlier subjects are "
+          "kept); reattach explicitly before further file evaluation.")
 
       .def("get_id", [](const lunapi_inst_t &a) { return a.get_id(); })
 

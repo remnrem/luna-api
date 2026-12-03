@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "lunapi"
-version = "1.8.1"
+version = "1.9.0"
 readme = "README.md"
 description = "Python interface to the Luna toolset for sleep signal analysis"
 requires-python = ">=3.9,<3.15"
@@ -57,6 +57,18 @@ classifiers = [
 [project.optional-dependencies]
 dev = [
   "pytest>=7",
+]
+# Optional, for independent Parquet/DuckDB readback in tests and user code.
+# Not required for native result databases or Parquet export.
+parquet = [
+  "pyarrow>=14",
+]
+test = [
+  "pytest>=7",
+  "pyarrow>=14",
+  # DuckDB's Python package 2.0.1 needs Python >= 3.11; the tests that use it
+  # skip without it.
+  "duckdb==2.0.1; python_version >= '3.11'",
 ]
 
 [tool.pytest.ini_options]

@@ -9,6 +9,8 @@ Uses two fixture tracks:
   lp + tmp_sl      — file-based sample-list workflow
 """
 
+from pathlib import Path
+
 import pytest
 import pandas as pd
 import numpy as np
@@ -172,3 +174,32 @@ def test_proj_proc_across_cohort(lp, tmp_sl):
     results = lp.proc("HEADERS")
     assert hasattr(results, "__getitem__")  # ProcResult is dict-like, not dict
     assert any("HEADERS" in k for k in results)
+
+
+def test_sample_list_path_applies_to_one_read_only(lp, tmp_path, tmp_edf):
+    """path= is prepended (with a separator) for that call; omitting it is path=""."""
+    import shutil
+    data = tmp_path / "data"
+    data.mkdir()
+    shutil.copy(tmp_edf, data / "x.edf")
+    sl = tmp_path / "rel.lst"
+    sl.write_text("s1\tx.edf\n")
+
+    # Luna joins with "/", so on Windows the result is "...\\data/x.edf":
+    # compare as paths (Windows treats both separators alike), not strings.
+    lp.sample_list(str(sl), path=str(data))            # no trailing separator
+    assert Path(lp.sample_list().EDF.iloc[0]) == data / "x.edf"
+
+    lp.sample_list(str(sl))                            # no path: earlier one must not carry over
+    assert lp.sample_list().EDF.iloc[0] == "x.edf"
+
+    lp.var("path", str(data) + "/")                     # nor a path set via var()
+    lp.sample_list(str(sl))
+    assert lp.sample_list().EDF.iloc[0] == "x.edf"
+
+    lp.sample_list(str(sl), path=str(data) + "/")      # trailing separator not doubled
+    edf = lp.sample_list().EDF.iloc[0]
+    assert "//" not in edf
+    assert Path(edf) == data / "x.edf"
+    lp.sample_list(str(sl), path="")
+    lp.clear()

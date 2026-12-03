@@ -12,6 +12,8 @@ QUIET="${NATIVE_DEPS_QUIET:-1}"
 BUILD_LOG="${ROOT}/native-deps-build.log"
 
 mkdir -p "${DEPS_DIR}" "${CACHE_DIR}"
+# LUNA_BASE_REF / LUNAPI_DUCKDB pinning and DuckDB SDK staging
+source "${ROOT}/scripts/native-duckdb.sh"
 : > "${BUILD_LOG}"
 if [[ "${QUIET}" == "1" ]]; then
   trap 'echo "native deps build failed; tail of ${BUILD_LOG}:"; tail -n 200 "${BUILD_LOG}" || true' ERR
@@ -33,7 +35,7 @@ case "${MODE}" in
     ;;
 esac
 
-echo "Native dependency mode: ${MODE}"
+echo "Native dependency mode: ${MODE} (DUCKDB=${LUNAPI_DUCKDB}, luna-base ${LUNA_BASE_REF})"
 
 have_fftw_cache() {
   [[ -f "${FFTW_LIB}" && -f "${FFTW_HDR}" ]]
@@ -44,7 +46,8 @@ have_lgbm_cache() {
 }
 
 have_luna_cache() {
-  [[ -f "${LUNA_LIB}" && -d "${LUNA_BASE_CACHE}" ]]
+  [[ -f "${LUNA_LIB}" && -d "${LUNA_BASE_CACHE}" ]] || return 1
+  luna_cache_matches
 }
 
 restore_fftw() {
@@ -84,6 +87,8 @@ restore_lgbm() {
 
 restore_luna() {
   cp "${LUNA_LIB}" "${DEPS_DIR}/libluna.a"
+  cp "${CACHE_DIR}/libluna-duckdb" "${CACHE_DIR}/libluna-revision" "${DEPS_DIR}/"
+  restore_duckdb
   local luna_src=""
   local luna_dst="${DEPS_DIR}/luna-base"
   if [[ -d "${LUNA_BASE_CACHE}" ]]; then
@@ -115,19 +120,32 @@ save_cache_payload() {
   if [[ -d "${DEPS_DIR}/include" ]]; then
     cp -R "${DEPS_DIR}/include" "${DEPS_INCLUDE_CACHE}"
   fi
+  write_luna_manifests "${CACHE_DIR}"
+  write_luna_manifests "${DEPS_DIR}"
   echo "CACHE_DIR=${CACHE_DIR}"
   ls -la "${CACHE_DIR}"
   ls -la "${DEPS_DIR}" || true
 }
 
+# An incomplete cache (e.g. saved by a run that failed part-way) never stops
+# the build: fall back to rebuilding whatever is missing.
+if [[ "${MODE}" == "lunapi" ]] && { ! have_fftw_cache || ! have_lgbm_cache || ! have_luna_cache; }; then
+  echo "Cache incomplete for lunapi mode:" \
+    "fftw=$(have_fftw_cache && echo yes || echo no)" \
+    "lgbm=$(have_lgbm_cache && echo yes || echo no)" \
+    "luna=$(have_luna_cache && echo yes || echo no)"
+  MODE=luna
+  echo "Falling back to NATIVE_DEPS_MODE=${MODE}"
+fi
+if [[ "${MODE}" == "luna" ]] && { ! have_fftw_cache || ! have_lgbm_cache; }; then
+  echo "Cache incomplete for luna mode:" \
+    "fftw=$(have_fftw_cache && echo yes || echo no)" \
+    "lgbm=$(have_lgbm_cache && echo yes || echo no)"
+  MODE=all
+  echo "Falling back to NATIVE_DEPS_MODE=${MODE}"
+fi
+
 if [[ "${MODE}" == "lunapi" ]]; then
-  if ! have_fftw_cache || ! have_lgbm_cache || ! have_luna_cache; then
-    echo "lunapi mode requires cached FFTW/LGBM/luna-base artifacts, but cache is incomplete"
-    echo "have_fftw_cache=$(have_fftw_cache && echo true || echo false)"
-    echo "have_lgbm_cache=$(have_lgbm_cache && echo true || echo false)"
-    echo "have_luna_cache=$(have_luna_cache && echo true || echo false)"
-    exit 1
-  fi
   echo "Using cached native dependencies from ${CACHE_DIR} (lunapi-only mode)"
   restore_fftw
   restore_lgbm
@@ -140,12 +158,6 @@ if [[ "${MODE}" == "lunapi" ]]; then
 fi
 
 if [[ "${MODE}" == "luna" ]]; then
-  if ! have_fftw_cache || ! have_lgbm_cache; then
-    echo "luna mode requires cached FFTW/LGBM artifacts, but cache is incomplete"
-    echo "have_fftw_cache=$(have_fftw_cache && echo true || echo false)"
-    echo "have_lgbm_cache=$(have_lgbm_cache && echo true || echo false)"
-    exit 1
-  fi
   echo "Using cached FFTW/LGBM and rebuilding luna-base"
   restore_fftw
   restore_lgbm
@@ -255,21 +267,21 @@ if [[ "${MODE}" == "all" ]]; then
 fi
 
 # luna-base (built in all/luna modes)
-cd "${DEPS_DIR}"
-rm -rf luna-base
+checkout_luna_base
 if [[ "${QUIET}" == "1" ]]; then
-  git clone https://github.com/remnrem/luna-base.git >> "${BUILD_LOG}" 2>&1
+  build_duckdb_sdk >> "${BUILD_LOG}" 2>&1
 else
-  git clone https://github.com/remnrem/luna-base.git
+  build_duckdb_sdk
 fi
-cd luna-base
+cd "${DEPS_DIR}/luna-base"
 if [[ "${QUIET}" == "1" ]]; then
   make -j4 \
     LGBM=1 \
     LGBM_PATH=../LightGBM/ \
     CPPFLAGS="${CPPFLAGS:-} -I${DEPS_DIR}/include" \
     LDFLAGS="${LDFLAGS:-} -L${DEPS_DIR} -L/usr/local/lib -pthread" \
-    LDLIBS="${LDLIBS:-} -pthread" >> "${BUILD_LOG}" 2>&1 || {
+    LDLIBS="${LDLIBS:-} -pthread" \
+    $(luna_duckdb_make_args) libluna.a >> "${BUILD_LOG}" 2>&1 || {
     echo "luna-base build failed; tail of ${BUILD_LOG}:"
     tail -n 200 "${BUILD_LOG}" || true
     exit 1
@@ -280,8 +292,10 @@ else
     LGBM_PATH=../LightGBM/ \
     CPPFLAGS="${CPPFLAGS:-} -I${DEPS_DIR}/include" \
     LDFLAGS="${LDFLAGS:-} -L${DEPS_DIR} -L/usr/local/lib -pthread" \
-    LDLIBS="${LDLIBS:-} -pthread"
+    LDLIBS="${LDLIBS:-} -pthread" \
+    $(luna_duckdb_make_args) libluna.a
 fi
 cp libluna.a "${LUNA_LIB}"
 cp libluna.a "${DEPS_DIR}/libluna.a"
+restore_duckdb
 save_cache_payload
