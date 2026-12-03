@@ -849,8 +849,11 @@ class proj:
 
     #------------------------------------------------------------------------
 
-    def proc(self, cmdstr ) -> ProcResult:
-        """Evaluate one or more Luna commands across all sample-list individuals.
+    def proc(self, cmdstr, n1=None, n2=None ) -> ProcResult:
+        """Evaluate one or more Luna commands across sample-list individuals.
+
+        By default all individuals are processed; *n1* and *n2* restrict
+        evaluation to a contiguous range of sample-list rows.
 
         Results are stored internally and also returned.  Use :meth:`table` or
         :meth:`strata` to interrogate specific outputs afterwards.
@@ -859,6 +862,19 @@ class proj:
         ----------
         cmdstr : str
           One or more Luna commands, optionally separated by newlines.
+        n1 : int, optional
+          First sample-list row to process (1-based, inclusive).  Defaults
+          to ``1``.  Mirrors Luna's ``n1`` option.
+        n2 : int, optional
+          Last sample-list row to process (1-based, inclusive).  Defaults
+          to the last row; values beyond the end are clamped.  Mirrors
+          Luna's ``n2`` option.
+
+        Notes
+        -----
+        The row range is applied via Luna's ``id`` special variable, so for
+        the duration of the call it replaces any ``id`` filter you have set
+        (that value is restored afterwards).  ``skip`` still applies.
 
         Returns
         -------
@@ -866,7 +882,33 @@ class proj:
         """
         from .parallel import ProcResult, _errors_frame, _stdout_frame, _records_frame
         proj._stored = None
-        proj.eng.eval(cmdstr)
+
+        if n1 is None and n2 is None:
+            proj.eng.eval(cmdstr)
+        else:
+            nobs = proj.eng.nobs()
+            lo = 1 if n1 is None else int(n1)
+            hi = nobs if n2 is None else min(int(n2), nobs)
+            if lo < 1 or lo > hi:
+                raise ValueError(
+                    f"invalid row range n1={n1}, n2={n2} for a sample list of {nobs} rows"
+                )
+            ids = [ proj.eng.get_id(i) for i in range(lo - 1, hi) ]
+            bad = [ i for i in ids if ',' in i ]
+            if bad:
+                raise ValueError(f"cannot use n1/n2 with IDs containing commas: {bad}")
+
+            prev_id = proj.eng.get_opt('id')
+            proj.eng.opt('id', ','.join(ids))
+            try:
+                proj.eng.eval(cmdstr)
+            finally:
+                if prev_id is None:
+                    proj.eng.opt('id', '')        # clear the ID filter ...
+                    proj.eng.clear_opts(['id'])   # ... and the stored variable
+                else:
+                    proj.eng.opt('id', prev_id)
+
         return ProcResult(
             _owner=self,
             errors=_errors_frame([]),
@@ -992,8 +1034,8 @@ class proj:
 
     #------------------------------------------------------------------------
 
-    def silent_proc(self, cmdstr ) -> ProcResult:
-        """Evaluate Luna commands across all sample-list individuals without printing log output.
+    def silent_proc(self, cmdstr, n1=None, n2=None ) -> ProcResult:
+        """Evaluate Luna commands across sample-list individuals without printing log output.
 
         Identical to :meth:`proc` but suppresses console output for the
         duration of the call, then restores the previous silence state.
@@ -1002,24 +1044,21 @@ class proj:
         ----------
         cmdstr : str
           One or more Luna commands, optionally separated by newlines.
+        n1 : int, optional
+          First sample-list row to process (1-based, inclusive); see :meth:`proc`.
+        n2 : int, optional
+          Last sample-list row to process (1-based, inclusive); see :meth:`proc`.
 
         Returns
         -------
         ProcResult
         """
-        from .parallel import ProcResult, _errors_frame, _stdout_frame, _records_frame
         silence_mode = self.is_silenced()
         self.silence(True,False)
-        proj._stored = None
-        proj.eng.eval(cmdstr)
-        self.silence( silence_mode , False )
-        return ProcResult(
-            _owner=self,
-            errors=_errors_frame([]),
-            stdout=_stdout_frame([]),
-            records=_records_frame([]),
-            workers=1,
-        )
+        try:
+            return self.proc(cmdstr, n1=n1, n2=n2)
+        finally:
+            self.silence( silence_mode , False )
 
     #------------------------------------------------------------------------
 
