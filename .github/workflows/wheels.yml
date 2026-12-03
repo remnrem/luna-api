@@ -36,8 +36,10 @@ env:
   # v5: luna-base pinned by commit, libluna built with DUCKDB=1, DuckDB SDK
   # cached alongside. Older (v4) payloads are never reused as-is.
   NATIVE_DEPS_CACHE_VERSION: v5
-  # Installed-wheel tests (duckdb only for the coexistence test).
-  CIBW_TEST_REQUIRES: "pytest pyarrow duckdb==2.0.1;python_version>='3.10'"
+  # Installed-wheel tests: install the "test" extra from pyproject.toml (its
+  # duckdb pin carries a python_version marker; passing that marker through
+  # CIBW_TEST_REQUIRES breaks on Windows shell quoting).
+  CIBW_TEST_EXTRAS: "test"
   CIBW_TEST_COMMAND: "pytest -q -p no:cacheprovider {project}/tests"
 
 jobs:
@@ -248,7 +250,8 @@ jobs:
           copy %GITHUB_WORKSPACE%\new_files\unistd.h .
           git clone --depth 1 https://github.com/tronkko/dirent.git
           git clone --depth 1 https://github.com/alex85k/wingetopt.git
-          nmake -f NMakefile DUCKDB=1 DUCKDB_PATH=..\duckdb
+          nmake -f NMakefile DUCKDB=1 DUCKDB_PATH=..\duckdb libluna.lib
+          if errorlevel 1 exit /b 1
           copy libluna.lib ..
           copy libluna-duckdb ..
           echo %LUNA_BASE_COMMIT%> ..\libluna-revision

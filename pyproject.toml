@@ -66,7 +66,9 @@ parquet = [
 test = [
   "pytest>=7",
   "pyarrow>=14",
-  "duckdb==2.0.1",
+  # DuckDB's Python package 2.0.1 needs Python >= 3.11; the tests that use it
+  # skip without it.
+  "duckdb==2.0.1; python_version >= '3.11'",
 ]
 
 [tool.pytest.ini_options]
